@@ -1,4 +1,4 @@
- #!/bin/zsh
+#!/bin/zsh
 
 ns=notify-send
 $ns "Wallpaper"
@@ -14,9 +14,16 @@ $ns "Wallpaper"
 
  # Use fzf to select an image with preview
  # selected_file=$(fd . -e png ~/Pictures | fzf --preview 'kitten icat {}')
- # neovim :terminal has no sixel/kitty protocol support; fall back to unicode blocks
- # selected_file=$(fd . -e png -e jpg -d1 ~/Pictures | fzf --preview 'chafa -f sixel --size 40x20 {}')
- selected_file=$(fd . -e png -e jpg -d1 ~/Pictures | fzf --preview 'chafa --fill=block --symbols=block -c full -s 1 --size 40x20 {}')
+ # leader_wall launches this in a real kitty window, so use kitty's native graphics
+ # protocol for a pixel-accurate preview. ${FZF_PREVIEW_*} are expanded by fzf's
+ # own preview shell (keep them single-quoted). If ever run without kitty graphics
+ # (e.g. inside zellij/tmux, which drop the protocol), fall back to chafa symbols.
+ if [[ "$TERM" == *kitty* && -z "$ZELLIJ" && -z "$TMUX" ]]; then
+   preview='kitten icat --clear --transfer-mode=memory --stdin=no --place=${FZF_PREVIEW_COLUMNS}x${FZF_PREVIEW_LINES}@0x0 {}'
+ else
+   preview='chafa -f symbols -c full --size ${FZF_PREVIEW_COLUMNS}x${FZF_PREVIEW_LINES} {}'
+ fi
+ selected_file=$(fd . -e png -e jpg -d1 ~/Pictures | fzf --preview "$preview")
 
  # Set the selected image as the background using feh
  if [[ -n "$selected_file" ]]; then
