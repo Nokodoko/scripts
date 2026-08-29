@@ -1,0 +1,235 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"syscall"
+	"time"
+)
+
+// entry is one ledger row: a project root's port assignment.
+type entry struct {
+	Port       int       `json:"port"`
+	AssignedAt time.Time `json:"assigned_at"`
+	Source     string    `json:"source,omitempty"` // "icky" or "import"
+}
+
+// ledger maps absolute, symlink-resolved project roots to ports.
+type ledger struct {
+	Version  int              `json:"version"`
+	Projects map[string]entry `json:"projects"`
+}
+
+func newLedger() *ledger {
+	return &ledger{Version: 1, Projects: map[string]entry{}}
+}
+
+// lockLedger takes an exclusive flock on the ledger's lock file for the
+// whole read-modify-write. The returned func releases it.
+func lockLedger(p paths) (func(), error) {
+	if err := os.MkdirAll(p.stateDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create %s: %w", p.stateDir, err)
+	}
+	f, err := os.OpenFile(p.lock, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", p.lock, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock %s: %w", p.lock, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+// loadLedger reads the ledger; exists is false when the file is absent.
+func loadLedger(path string) (led *ledger, exists bool, err error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return newLedger(), false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s: %w", path, err)
+	}
+	led = newLedger()
+	if err := json.Unmarshal(data, led); err != nil {
+		return nil, false, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if led.Projects == nil {
+		led.Projects = map[string]entry{}
+	}
+	return led, true, nil
+}
+
+// save writes the ledger atomically (temp file in the same dir + rename).
+func (l *ledger) save(path string) error {
+	data, err := json.MarshalIndent(l, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode ledger: %w", err)
+	}
+	data = append(data, '\n')
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".ports-*.json")
+	if err != nil {
+		return fmt.Errorf("temp file in %s: %w", dir, err)
+	}
+	name := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := os.Chmod(name, 0o644); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("chmod %s: %w", name, err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("rename to %s: %w", path, err)
+	}
+	return nil
+}
+
+// assign records root -> port and reports whether the ledger changed.
+func (l *ledger) assign(root string, port int) bool {
+	if e, ok := l.Projects[root]; ok && e.Port == port {
+		return false
+	}
+	l.Projects[root] = entry{Port: port, AssignedAt: time.Now().UTC(), Source: "icky"}
+	return true
+}
+
+// importDropIns bootstraps a missing ledger from existing systemd drop-ins
+// whose WorkingDirectory exists on disk; stale ones are warned about and
+// skipped. Returns the number imported.
+func (l *ledger) importDropIns(dropins map[int]dropIn, warn io.Writer) int {
+	n := 0
+	for _, port := range sortedPorts(dropins) {
+		d := dropins[port]
+		st, err := os.Stat(d.Dir)
+		if err != nil || !st.IsDir() {
+			fmt.Fprintf(warn, "icky: warning: skipping %s: WorkingDirectory=%s does not exist\n", d.File, d.Dir)
+			continue
+		}
+		if _, dup := l.Projects[d.Dir]; dup {
+			continue
+		}
+		l.Projects[d.Dir] = entry{Port: port, AssignedAt: time.Now().UTC(), Source: "import"}
+		n++
+	}
+	return n
+}
+
+// knownPorts merges drop-in instances and ledger rows into port -> root;
+// the ledger wins on conflict.
+func knownPorts(l *ledger, dropins map[int]dropIn) map[int]string {
+	known := make(map[int]string, len(dropins)+len(l.Projects))
+	for port, d := range dropins {
+		known[port] = d.Dir
+	}
+	for root, e := range l.Projects {
+		known[e.Port] = root
+	}
+	return known
+}
+
+// allocate picks the port for root. Same project reuses its port; an
+// explicit --port must not belong to another project or be listening; a
+// new project gets max(known)+1 (min basePort), skipping listening ports.
+func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, force bool) (int, string, error) {
+	known := knownPorts(l, dropins)
+	cur, has := l.Projects[root]
+
+	if explicit != 0 {
+		if owner, ok := known[explicit]; ok && owner != root {
+			return 0, "", fmt.Errorf("port %d is already mapped to %s", explicit, owner)
+		}
+		if has && cur.Port == explicit {
+			return explicit, "explicit --port, matches ledger", nil
+		}
+		if has && !force {
+			return 0, "", fmt.Errorf("project is already mapped to port %d; pass --force to remap to %d", cur.Port, explicit)
+		}
+		if listening(explicit) {
+			return 0, "", fmt.Errorf("port %d is already listening", explicit)
+		}
+		if has {
+			return explicit, fmt.Sprintf("explicit --port, remapped from %d; disable the old instance with: systemctl --user disable --now icarus-serve@%d.service", cur.Port, cur.Port), nil
+		}
+		return explicit, "explicit --port", nil
+	}
+
+	if has {
+		return cur.Port, "reused from ledger", nil
+	}
+	for _, port := range sortedKeys(known) {
+		if known[port] == root {
+			return port, "reused from existing drop-in", nil
+		}
+	}
+
+	next := basePort
+	for port := range known {
+		if port >= next {
+			next = port + 1
+		}
+	}
+	for tries := 0; tries < 512 && next <= 65535; tries++ {
+		if _, taken := known[next]; !taken && !listening(next) {
+			return next, "allocated", nil
+		}
+		next++
+	}
+	return 0, "", fmt.Errorf("no free port found above %d", basePort)
+}
+
+// listening reports whether 127.0.0.1:port already has a listener (or
+// cannot be bound), by attempting a bind and releasing it.
+func listening(port int) bool {
+	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return true
+	}
+	_ = l.Close()
+	return false
+}
+
+func sortedPorts(m map[int]dropIn) []int {
+	ports := make([]int, 0, len(m))
+	for p := range m {
+		ports = append(ports, p)
+	}
+	sort.Ints(ports)
+	return ports
+}
+
+func sortedKeys(m map[int]string) []int {
+	ports := make([]int, 0, len(m))
+	for p := range m {
+		ports = append(ports, p)
+	}
+	sort.Ints(ports)
+	return ports
+}

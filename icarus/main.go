@@ -1,0 +1,236 @@
+// Command icky bootstraps a per-project `icarus serve` systemd user unit.
+//
+// It resolves the project root from the current directory, assigns the
+// project a stable loopback port recorded in a persistent ledger, writes the
+// icarus-serve@.service template plus a per-instance WorkingDirectory
+// drop-in, and enables icarus-serve@<PORT>.service.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"text/tabwriter"
+)
+
+const basePort = 7654
+
+type options struct {
+	dir      string
+	port     int
+	dryRun   bool
+	force    bool
+	noEnable bool
+	list     bool
+}
+
+// paths collects the XDG-derived locations icky reads and writes.
+type paths struct {
+	home     string
+	stateDir string
+	ledger   string
+	lock     string
+	unitDir  string
+}
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "icky: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func usage(flags *flag.FlagSet) func() {
+	return func() {
+		w := flags.Output()
+		fmt.Fprint(w, `icky - per-project icarus server bootstrapper
+
+Resolves the project root from the current directory, assigns it a stable
+loopback port, writes the icarus-serve@.service template plus a per-instance
+WorkingDirectory drop-in, and enables icarus-serve@<PORT>.service.
+
+USAGE
+  icky [flags]
+
+FLAGS
+`)
+		flags.PrintDefaults()
+		fmt.Fprint(w, `
+EXAMPLES
+  cd ~/Programs/ai/myproj && icky      # allocate a port, write units, enable --now, verify
+  icky --dry-run                       # show every file and command; change nothing
+  icky --no-enable                     # write files + ledger only (no systemctl, no HTTP)
+  icky --port 7700                     # pin an explicit port for this project
+  icky --dir ~/Programs/ai/other       # act on another project without cd
+  icky --list                          # print the port ledger
+
+FILES
+  ${XDG_STATE_HOME:-~/.local/state}/icky/ports.json                port ledger
+  ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service  template unit
+  ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@<PORT>.service.d/override.conf
+`)
+	}
+}
+
+func run(args []string) error {
+	flags := flag.NewFlagSet("icky", flag.ExitOnError)
+	var o options
+	flags.StringVar(&o.dir, "dir", "", "start directory for project-root resolution (default: cwd)")
+	flags.IntVar(&o.port, "port", 0, "pin an explicit port for this project")
+	flags.BoolVar(&o.dryRun, "dry-run", false, "print every file and command; write nothing, run nothing")
+	flags.BoolVar(&o.force, "force", false, "overwrite differing unit files, allow remap, allow $HOME as root")
+	flags.BoolVar(&o.noEnable, "no-enable", false, "write files and ledger only; skip systemctl and HTTP checks")
+	flags.BoolVar(&o.list, "list", false, "print the port ledger and exit")
+	flags.Usage = usage(flags)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q (see --help)", flags.Arg(0))
+	}
+	if o.port < 0 || o.port > 65535 {
+		return fmt.Errorf("--port %d out of range", o.port)
+	}
+
+	p, err := resolvePaths()
+	if err != nil {
+		return err
+	}
+	if o.list {
+		return listLedger(os.Stdout, p)
+	}
+	return bootstrap(os.Stdout, p, o)
+}
+
+func resolvePaths() (paths, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return paths{}, fmt.Errorf("home dir: %w", err)
+	}
+	if real, err := filepath.EvalSymlinks(home); err == nil {
+		home = real
+	}
+	stateHome := os.Getenv("XDG_STATE_HOME")
+	if stateHome == "" {
+		stateHome = filepath.Join(home, ".local", "state")
+	}
+	cfgHome := os.Getenv("XDG_CONFIG_HOME")
+	if cfgHome == "" {
+		cfgHome = filepath.Join(home, ".config")
+	}
+	stateDir := filepath.Join(stateHome, "icky")
+	return paths{
+		home:     home,
+		stateDir: stateDir,
+		ledger:   filepath.Join(stateDir, "ports.json"),
+		lock:     filepath.Join(stateDir, "ports.json.lock"),
+		unitDir:  filepath.Join(cfgHome, "systemd", "user"),
+	}, nil
+}
+
+// bootstrap is the default workflow: resolve root, allocate port, write
+// unit files, persist the ledger, activate.
+func bootstrap(out io.Writer, p paths, o options) error {
+	start := o.dir
+	if start == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("getwd: %w", err)
+		}
+		start = wd
+	}
+	root, how, err := resolveRoot(start, p.home)
+	if err != nil {
+		return err
+	}
+	if root == p.home && !o.force {
+		return fmt.Errorf("refusing to use $HOME (%s) as project root; cd into a project or pass --force", root)
+	}
+	fmt.Fprintf(out, "icky: project root %s (via %s)\n", root, how)
+
+	ops := &fileOps{out: out, dryRun: o.dryRun}
+
+	if !o.dryRun {
+		unlock, err := lockLedger(p)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	dropins, err := scanDropIns(p.unitDir)
+	if err != nil {
+		return err
+	}
+	led, exists, err := loadLedger(p.ledger)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		n := led.importDropIns(dropins, os.Stderr)
+		fmt.Fprintf(out, "icky: ledger %s missing; imported %d assignment(s) from %s\n", p.ledger, n, p.unitDir)
+	}
+
+	port, reason, err := allocate(led, dropins, root, o.port, o.force)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "icky: port %d (%s)\n", port, reason)
+
+	if err := writeTemplate(ops, p.unitDir, o.force); err != nil {
+		return err
+	}
+	if err := writeDropIn(ops, p.unitDir, port, root, o.force); err != nil {
+		return err
+	}
+	if led.assign(root, port) || !exists {
+		if err := ops.saveLedger(p.ledger, led); err != nil {
+			return err
+		}
+	}
+
+	if o.noEnable {
+		fmt.Fprintln(out, "icky: --no-enable: skipping daemon-reload, enable --now, and HTTP checks")
+	} else if err := activate(ops, port); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "icky: %s → http://localhost:%d/ (icarus-serve@%d.service)\n", root, port, port)
+	return nil
+}
+
+// listLedger prints the ledger as a table, falling back to an in-memory
+// import of the systemd drop-ins when no ledger exists yet.
+func listLedger(out io.Writer, p paths) error {
+	dropins, err := scanDropIns(p.unitDir)
+	if err != nil {
+		return err
+	}
+	led, exists, err := loadLedger(p.ledger)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		led.importDropIns(dropins, os.Stderr)
+		fmt.Fprintf(out, "icky: ledger %s missing; showing drop-in imports from %s (not persisted)\n", p.ledger, p.unitDir)
+	}
+	roots := make([]string, 0, len(led.Projects))
+	for root := range led.Projects {
+		roots = append(roots, root)
+	}
+	sort.Slice(roots, func(i, j int) bool {
+		return led.Projects[roots[i]].Port < led.Projects[roots[j]].Port
+	})
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "PORT\tPROJECT\tASSIGNED_AT\tSOURCE\tLISTENING\tUNIT")
+	for _, root := range roots {
+		e := led.Projects[root]
+		unit := fmt.Sprintf("icarus-serve@%d.service", e.Port)
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%v\t%s\n",
+			e.Port, root, e.AssignedAt.Format("2006-01-02T15:04:05Z"), e.Source,
+			listening(e.Port), unitState(true, unit))
+	}
+	return tw.Flush()
+}

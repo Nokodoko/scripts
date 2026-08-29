@@ -1,0 +1,369 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	icarusBin     = "/usr/local/bin/icarus"
+	templateName  = "icarus-serve@.service"
+	dropInName    = "override.conf"
+	legacyDropIn  = "overide.conf"
+	systemUnit    = "icarus-serve.service"
+	httpProbeWait = 5 * time.Second
+)
+
+// templateUnit deviates from the spec deliberately: Restart=always (the
+// Ctrl-K Shift-R restart tail relies on restart after a clean exit),
+// RestartSec=3, and an optional user-readable EnvironmentFile because the
+// user manager cannot read root-only /etc/icarus/serve.env.
+const templateUnit = `[Unit]
+Description=icarus serve on port %i
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/icarus serve --addr 127.0.0.1:%i
+EnvironmentFile=-%h/.config/icarus/serve.env
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`
+
+var dropInDirRE = regexp.MustCompile(`^icarus-serve@(\d+)\.service\.d$`)
+
+// dropIn is one icarus-serve@<PORT>.service.d instance found on disk.
+type dropIn struct {
+	Port int
+	Dir  string // WorkingDirectory value, symlink-resolved when it exists
+	File string // the .conf that supplied it
+}
+
+func dropInContent(root string) string {
+	return "[Service]\nWorkingDirectory=" + root + "\n"
+}
+
+// fileOps performs (or, in dry-run mode, narrates) filesystem writes and
+// command execution.
+type fileOps struct {
+	out    io.Writer
+	dryRun bool
+}
+
+func (f *fileOps) write(path, content string) error {
+	if f.dryRun {
+		fmt.Fprintf(f.out, "[dry-run] would write %s:\n%s", path, indent(content))
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	fmt.Fprintf(f.out, "icky: wrote %s\n", path)
+	return nil
+}
+
+func (f *fileOps) rename(from, to string) error {
+	if f.dryRun {
+		fmt.Fprintf(f.out, "[dry-run] would rename %s -> %s\n", from, to)
+		return nil
+	}
+	if err := os.Rename(from, to); err != nil {
+		return fmt.Errorf("rename %s: %w", from, err)
+	}
+	fmt.Fprintf(f.out, "icky: renamed %s -> %s\n", from, to)
+	return nil
+}
+
+func (f *fileOps) remove(path string) error {
+	if f.dryRun {
+		fmt.Fprintf(f.out, "[dry-run] would remove %s\n", path)
+		return nil
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove %s: %w", path, err)
+	}
+	fmt.Fprintf(f.out, "icky: removed %s\n", path)
+	return nil
+}
+
+func (f *fileOps) run(name string, args ...string) error {
+	line := name + " " + strings.Join(args, " ")
+	if f.dryRun {
+		fmt.Fprintf(f.out, "[dry-run] would run: %s\n", line)
+		return nil
+	}
+	fmt.Fprintf(f.out, "+ %s\n", line)
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = f.out
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s: %w", line, err)
+	}
+	return nil
+}
+
+func (f *fileOps) saveLedger(path string, led *ledger) error {
+	if f.dryRun {
+		fmt.Fprintf(f.out, "[dry-run] would write ledger %s with %d project(s)\n", path, len(led.Projects))
+		return nil
+	}
+	if err := led.save(path); err != nil {
+		return err
+	}
+	fmt.Fprintf(f.out, "icky: wrote ledger %s\n", path)
+	return nil
+}
+
+func indent(s string) string {
+	var b strings.Builder
+	for _, line := range strings.SplitAfter(s, "\n") {
+		if line == "" {
+			continue
+		}
+		b.WriteString("    ")
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+// scanDropIns reads every icarus-serve@<PORT>.service.d/*.conf under
+// unitDir. Later .conf files override earlier ones, as systemd does.
+func scanDropIns(unitDir string) (map[int]dropIn, error) {
+	entries, err := os.ReadDir(unitDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[int]dropIn{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", unitDir, err)
+	}
+	res := map[int]dropIn{}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		m := dropInDirRE.FindStringSubmatch(e.Name())
+		if m == nil {
+			continue
+		}
+		port, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		confs, err := filepath.Glob(filepath.Join(unitDir, e.Name(), "*.conf"))
+		if err != nil {
+			return nil, fmt.Errorf("glob %s: %w", e.Name(), err)
+		}
+		d := dropIn{Port: port}
+		for _, c := range confs {
+			if wd, ok := workingDirectory(c); ok {
+				d.Dir, d.File = wd, c
+			}
+		}
+		if d.File != "" {
+			res[port] = d
+		}
+	}
+	return res, nil
+}
+
+// workingDirectory extracts the last WorkingDirectory= value from a unit
+// fragment, symlink-resolved when the directory exists.
+func workingDirectory(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	var wd string
+	found := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if v, ok := strings.CutPrefix(line, "WorkingDirectory="); ok {
+			wd, found = strings.TrimSpace(v), true
+		}
+	}
+	if !found || wd == "" {
+		return "", false
+	}
+	if real, err := filepath.EvalSymlinks(wd); err == nil {
+		wd = real
+	}
+	return wd, true
+}
+
+// writeTemplate creates the template unit; an existing, differing template
+// is kept (with a warning) unless force is set.
+func writeTemplate(ops *fileOps, unitDir string, force bool) error {
+	path := filepath.Join(unitDir, templateName)
+	existing, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return ops.write(path, templateUnit)
+	case err != nil:
+		return fmt.Errorf("read %s: %w", path, err)
+	case strings.TrimSpace(string(existing)) == strings.TrimSpace(templateUnit):
+		fmt.Fprintf(ops.out, "icky: template %s unchanged\n", path)
+		return nil
+	case force:
+		fmt.Fprintf(ops.out, "icky: template %s differs; overwriting (--force)\n", path)
+		return ops.write(path, templateUnit)
+	default:
+		fmt.Fprintf(os.Stderr, "icky: warning: template %s differs from icky's; keeping existing (use --force to overwrite)\n", path)
+		return nil
+	}
+}
+
+// writeDropIn writes icarus-serve@<PORT>.service.d/override.conf, renaming a
+// legacy overide.conf first. Identical content is a no-op; differing
+// content is an error unless force is set.
+func writeDropIn(ops *fileOps, unitDir string, port int, root string, force bool) error {
+	dir := filepath.Join(unitDir, fmt.Sprintf("icarus-serve@%d.service.d", port))
+	legacy := filepath.Join(dir, legacyDropIn)
+	target := filepath.Join(dir, dropInName)
+
+	legacyData, legacyErr := os.ReadFile(legacy)
+	targetData, targetErr := os.ReadFile(target)
+	hasLegacy := legacyErr == nil
+	hasTarget := targetErr == nil
+	if hasLegacy {
+		switch {
+		case !hasTarget:
+			if err := ops.rename(legacy, target); err != nil {
+				return err
+			}
+			targetData, hasTarget = legacyData, true
+		case strings.TrimSpace(string(legacyData)) == strings.TrimSpace(string(targetData)) || force:
+			if err := ops.remove(legacy); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("%s and %s both exist with different content; resolve manually or pass --force", legacy, target)
+		}
+	}
+
+	want := dropInContent(root)
+	switch {
+	case !hasTarget:
+		return ops.write(target, want)
+	case strings.TrimSpace(string(targetData)) == strings.TrimSpace(want):
+		fmt.Fprintf(ops.out, "icky: drop-in %s unchanged\n", target)
+		return nil
+	case force:
+		fmt.Fprintf(ops.out, "icky: drop-in %s differs; overwriting (--force)\n", target)
+		return ops.write(target, want)
+	default:
+		cur, _ := workingDirectory(target)
+		return fmt.Errorf("%s already exists with WorkingDirectory=%s (want %s); pass --force to overwrite", target, cur, root)
+	}
+}
+
+// activate reloads the user manager, enables the instance, and verifies it.
+// If the port is already held by something other than the user unit, it
+// prints a notice and returns nil without touching systemd.
+func activate(ops *fileOps, port int) error {
+	unit := fmt.Sprintf("icarus-serve@%d.service", port)
+	me := currentUser()
+	if l := lingerStatus(me); l != "" && l != "yes" {
+		fmt.Fprintf(ops.out, "icky: notice: Linger=%s; user units stop at logout. Enable with: loginctl enable-linger %s\n", l, me)
+	}
+	if _, err := os.Stat(icarusBin); err != nil {
+		fmt.Fprintf(os.Stderr, "icky: warning: %s not found; the unit's ExecStart will fail until icarus is installed\n", icarusBin)
+	}
+
+	if listening(port) && unitState(true, unit) != "active" {
+		fmt.Fprintf(ops.out, "icky: notice: 127.0.0.1:%d is already listening but %s is not active.\n", port, unit)
+		if unitState(false, systemUnit) == "active" {
+			fmt.Fprintf(ops.out, "icky: notice: the SYSTEM unit %s holds it. To hand the port to the user unit: sudo systemctl disable --now icarus-serve && icky\n", systemUnit)
+		} else {
+			fmt.Fprintf(ops.out, "icky: notice: another process holds it (ss -ltnp | rg %d). Free the port and re-run icky.\n", port)
+		}
+		fmt.Fprintln(ops.out, "icky: skipping activation.")
+		return nil
+	}
+
+	if err := ops.run("systemctl", "--user", "daemon-reload"); err != nil {
+		return err
+	}
+	if err := ops.run("systemctl", "--user", "enable", "--now", unit); err != nil {
+		return err
+	}
+	if ops.dryRun {
+		fmt.Fprintf(ops.out, "[dry-run] would check: systemctl --user is-active %s; GET http://127.0.0.1:%d/\n", unit, port)
+		return nil
+	}
+	state := unitState(true, unit)
+	fmt.Fprintf(ops.out, "icky: %s is %s\n", unit, state)
+	if state != "active" {
+		return fmt.Errorf("%s is %s (see: journalctl --user -u %s -n 50)", unit, state, unit)
+	}
+	httpProbe(ops.out, port)
+	return nil
+}
+
+// unitState returns `systemctl [--user] is-active <unit>` output, trimmed.
+func unitState(userScope bool, unit string) string {
+	args := []string{"is-active", unit}
+	if userScope {
+		args = append([]string{"--user"}, args...)
+	}
+	out, _ := exec.Command("systemctl", args...).Output()
+	state := strings.TrimSpace(string(out))
+	if state == "" {
+		return "unknown"
+	}
+	return state
+}
+
+func lingerStatus(username string) string {
+	out, err := exec.Command("loginctl", "show-user", username, "-p", "Linger", "--value").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func currentUser() string {
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		return u.Username
+	}
+	return os.Getenv("USER")
+}
+
+// httpProbe GETs the server root with retries for up to httpProbeWait and
+// reports the outcome; it never fails the run.
+func httpProbe(out io.Writer, port int) {
+	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	deadline := time.Now().Add(httpProbeWait)
+	for {
+		resp, err := client.Get(url)
+		if err == nil {
+			_ = resp.Body.Close()
+			fmt.Fprintf(out, "icky: GET %s -> %s\n", url, resp.Status)
+			return
+		}
+		if time.Now().After(deadline) {
+			fmt.Fprintf(out, "icky: warning: no HTTP response from %s within %s: %v\n", url, httpProbeWait, err)
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
