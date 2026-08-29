@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -172,7 +173,11 @@ func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, forc
 		if has && !force {
 			return 0, "", fmt.Errorf("project is already mapped to port %d; pass --force to remap to %d", cur.Port, explicit)
 		}
-		if listening(explicit) {
+		lst, err := listening(explicit)
+		if err != nil {
+			return 0, "", err
+		}
+		if lst {
 			return 0, "", fmt.Errorf("port %d is already listening", explicit)
 		}
 		if has {
@@ -197,23 +202,43 @@ func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, forc
 		}
 	}
 	for tries := 0; tries < 512 && next <= 65535; tries++ {
-		if _, taken := known[next]; !taken && !listening(next) {
-			return next, "allocated", nil
+		if _, taken := known[next]; !taken {
+			lst, err := listening(next)
+			if err != nil {
+				return 0, "", err
+			}
+			if !lst {
+				return next, "allocated", nil
+			}
 		}
 		next++
 	}
 	return 0, "", fmt.Errorf("no free port found above %d", basePort)
 }
 
-// listening reports whether 127.0.0.1:port already has a listener (or
-// cannot be bound), by attempting a bind and releasing it.
-func listening(port int) bool {
+// listening reports whether 127.0.0.1:port already has a listener, by
+// attempting a bind and releasing it. Only EADDRINUSE means "listening";
+// any other bind failure (EACCES, ENFILE, ...) is returned as an error so
+// callers surface it instead of misreporting or walking the port space.
+func listening(port int) (bool, error) {
 	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return true
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return true, nil
+		}
+		return false, fmt.Errorf("probe 127.0.0.1:%d: %w", port, err)
 	}
 	_ = l.Close()
-	return false
+	return false, nil
+}
+
+// listeningCell renders listening() for the --list table.
+func listeningCell(port int) string {
+	lst, err := listening(port)
+	if err != nil {
+		return "error"
+	}
+	return strconv.FormatBool(lst)
 }
 
 func sortedPorts(m map[int]dropIn) []int {

@@ -327,7 +327,11 @@ func activate(ops *fileOps, port int) error {
 		fmt.Fprintf(os.Stderr, "icky: warning: %s not found; the unit's ExecStart will fail until icarus is installed\n", icarusBin)
 	}
 
-	if listening(port) && unitState(true, unit) != "active" {
+	lst, err := listening(port)
+	if err != nil {
+		return err
+	}
+	if lst && unitState(true, unit) != "active" {
 		fmt.Fprintf(ops.out, "icky: notice: 127.0.0.1:%d is already listening but %s is not active.\n", port, unit)
 		if unitState(false, systemUnit) == "active" {
 			fmt.Fprintf(ops.out, "icky: notice: the SYSTEM unit %s holds it. To hand the port to the user unit: sudo systemctl disable --now icarus-serve && icky\n", systemUnit)

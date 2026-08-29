@@ -228,9 +228,9 @@ func listLedger(out io.Writer, p paths) error {
 	for _, root := range roots {
 		e := led.Projects[root]
 		unit := fmt.Sprintf("icarus-serve@%d.service", e.Port)
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%v\t%s\n",
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",
 			e.Port, root, e.AssignedAt.Format("2006-01-02T15:04:05Z"), e.Source,
-			listening(e.Port), unitState(true, unit))
+			listeningCell(e.Port), unitState(true, unit))
 	}
 	return tw.Flush()
 }
