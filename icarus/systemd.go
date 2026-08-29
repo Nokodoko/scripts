@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +50,7 @@ var dropInDirRE = regexp.MustCompile(`^icarus-serve@(\d+)\.service\.d$`)
 // dropIn is one icarus-serve@<PORT>.service.d instance found on disk.
 type dropIn struct {
 	Port int
-	Dir  string // WorkingDirectory value, symlink-resolved when it exists
+	Dir  string // WorkingDirectory value, normalized and symlink-resolved
 	File string // the .conf that supplied it
 }
 
@@ -145,7 +146,7 @@ func indent(s string) string {
 
 // scanDropIns reads every icarus-serve@<PORT>.service.d/*.conf under
 // unitDir. Later .conf files override earlier ones, as systemd does.
-func scanDropIns(unitDir string) (map[int]dropIn, error) {
+func scanDropIns(unitDir, home string) (map[int]dropIn, error) {
 	entries, err := os.ReadDir(unitDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[int]dropIn{}, nil
@@ -172,7 +173,7 @@ func scanDropIns(unitDir string) (map[int]dropIn, error) {
 		}
 		d := dropIn{Port: port}
 		for _, c := range confs {
-			if wd, ok := workingDirectory(c); ok {
+			if wd, ok := workingDirectory(c, home); ok {
 				d.Dir, d.File = wd, c
 			}
 		}
@@ -183,30 +184,62 @@ func scanDropIns(unitDir string) (map[int]dropIn, error) {
 	return res, nil
 }
 
-// workingDirectory extracts the last WorkingDirectory= value from a unit
-// fragment, symlink-resolved when the directory exists.
-func workingDirectory(path string) (string, bool) {
-	f, err := os.Open(path)
+// workingDirectory extracts the normalized WorkingDirectory= value from a
+// unit fragment on disk.
+func workingDirectory(path, home string) (string, bool) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", false
 	}
-	defer f.Close()
-	var wd string
+	return workingDirectoryOf(data, home)
+}
+
+// workingDirectoryOf extracts the last WorkingDirectory= value from unit
+// fragment bytes, normalized via normalizeWorkingDirectory.
+func workingDirectoryOf(data []byte, home string) (string, bool) {
+	var raw string
 	found := false
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if v, ok := strings.CutPrefix(line, "WorkingDirectory="); ok {
-			wd, found = strings.TrimSpace(v), true
+			raw, found = v, true
 		}
 	}
-	if !found || wd == "" {
+	if !found {
 		return "", false
 	}
-	if real, err := filepath.EvalSymlinks(wd); err == nil {
-		wd = real
+	wd := normalizeWorkingDirectory(raw, home)
+	if wd == "" {
+		return "", false
 	}
 	return wd, true
+}
+
+// normalizeWorkingDirectory canonicalizes a raw WorkingDirectory= value the
+// way systemd reads it: strip the "-" ignore-missing prefix and surrounding
+// quotes, expand a leading "~", clean, and resolve symlinks when the
+// directory exists. Hand-edited drop-ins thus import and match exactly.
+func normalizeWorkingDirectory(raw, home string) string {
+	v := strings.TrimSpace(raw)
+	v = strings.TrimPrefix(v, "-")
+	v = strings.TrimSpace(strings.Trim(v, "\"'"))
+	switch {
+	case v == "~":
+		v = home
+	default:
+		if rest, ok := strings.CutPrefix(v, "~/"); ok {
+			v = filepath.Join(home, rest)
+		}
+	}
+	if v == "" {
+		return ""
+	}
+	v = filepath.Clean(v)
+	if real, err := filepath.EvalSymlinks(v); err == nil {
+		v = real
+	}
+	return v
 }
 
 // writeTemplate creates the template unit; an existing, differing template
@@ -232,9 +265,10 @@ func writeTemplate(ops *fileOps, unitDir string, force bool) error {
 }
 
 // writeDropIn writes icarus-serve@<PORT>.service.d/override.conf, renaming a
-// legacy overide.conf first. Identical content is a no-op; differing
-// content is an error unless force is set.
-func writeDropIn(ops *fileOps, unitDir string, port int, root string, force bool) error {
+// legacy overide.conf first. Identical content, or an existing drop-in whose
+// normalized WorkingDirectory already selects root, is a no-op; a different
+// WorkingDirectory is an error unless force is set.
+func writeDropIn(ops *fileOps, unitDir string, port int, root, home string, force bool) error {
 	dir := filepath.Join(unitDir, fmt.Sprintf("icarus-serve@%d.service.d", port))
 	legacy := filepath.Join(dir, legacyDropIn)
 	target := filepath.Join(dir, dropInName)
@@ -244,13 +278,15 @@ func writeDropIn(ops *fileOps, unitDir string, port int, root string, force bool
 	hasLegacy := legacyErr == nil
 	hasTarget := targetErr == nil
 	if hasLegacy {
+		legacyWD, _ := workingDirectoryOf(legacyData, home)
+		targetWD, _ := workingDirectoryOf(targetData, home)
 		switch {
 		case !hasTarget:
 			if err := ops.rename(legacy, target); err != nil {
 				return err
 			}
 			targetData, hasTarget = legacyData, true
-		case strings.TrimSpace(string(legacyData)) == strings.TrimSpace(string(targetData)) || force:
+		case strings.TrimSpace(string(legacyData)) == strings.TrimSpace(string(targetData)) || legacyWD == targetWD || force:
 			if err := ops.remove(legacy); err != nil {
 				return err
 			}
@@ -260,17 +296,20 @@ func writeDropIn(ops *fileOps, unitDir string, port int, root string, force bool
 	}
 
 	want := dropInContent(root)
+	cur, hasCur := workingDirectoryOf(targetData, home)
 	switch {
 	case !hasTarget:
 		return ops.write(target, want)
 	case strings.TrimSpace(string(targetData)) == strings.TrimSpace(want):
 		fmt.Fprintf(ops.out, "icky: drop-in %s unchanged\n", target)
 		return nil
+	case hasCur && cur == root:
+		fmt.Fprintf(ops.out, "icky: drop-in %s already selects %s (different syntax); keeping as-is\n", target, root)
+		return nil
 	case force:
 		fmt.Fprintf(ops.out, "icky: drop-in %s differs; overwriting (--force)\n", target)
 		return ops.write(target, want)
 	default:
-		cur, _ := workingDirectory(target)
 		return fmt.Errorf("%s already exists with WorkingDirectory=%s (want %s); pass --force to overwrite", target, cur, root)
 	}
 }

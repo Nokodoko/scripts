@@ -160,7 +160,7 @@ func bootstrap(out io.Writer, p paths, o options) error {
 		}
 		defer unlock()
 	}
-	dropins, err := scanDropIns(p.unitDir)
+	dropins, err := scanDropIns(p.unitDir, p.home)
 	if err != nil {
 		return err
 	}
@@ -182,7 +182,7 @@ func bootstrap(out io.Writer, p paths, o options) error {
 	if err := writeTemplate(ops, p.unitDir, o.force); err != nil {
 		return err
 	}
-	if err := writeDropIn(ops, p.unitDir, port, root, o.force); err != nil {
+	if err := writeDropIn(ops, p.unitDir, port, root, p.home, o.force); err != nil {
 		return err
 	}
 	if led.assign(root, port) || !exists {
@@ -204,7 +204,7 @@ func bootstrap(out io.Writer, p paths, o options) error {
 // listLedger prints the ledger as a table, falling back to an in-memory
 // import of the systemd drop-ins when no ledger exists yet.
 func listLedger(out io.Writer, p paths) error {
-	dropins, err := scanDropIns(p.unitDir)
+	dropins, err := scanDropIns(p.unitDir, p.home)
 	if err != nil {
 		return err
 	}
