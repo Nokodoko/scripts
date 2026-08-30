@@ -20,13 +20,15 @@ import (
 )
 
 const (
-	icarusBin     = "/usr/local/bin/icarus"
-	templateName  = "icarus-serve@.service"
-	dropInName    = "override.conf"
-	legacyDropIn  = "overide.conf"
-	systemUnit    = "icarus-serve.service"
-	httpProbeWait = 5 * time.Second
-	defaultBind   = "127.0.0.1"
+	icarusBin         = "/usr/local/bin/icarus"
+	templateName      = "icarus-serve@.service"
+	dropInName        = "override.conf"
+	legacyDropIn      = "overide.conf"
+	systemUnit        = "icarus-serve.service"
+	httpProbeWait     = 5 * time.Second
+	defaultBind       = "127.0.0.1"
+	templateDropInDir = "icarus-serve@.service.d"
+	bindDropInName    = "wg-bind.conf"
 )
 
 // renderTemplateUnit deviates from the spec deliberately: Restart=always
@@ -59,6 +61,13 @@ func validateBindAddr(addr string) error {
 		return fmt.Errorf("%q is not an IP literal", addr)
 	}
 	return nil
+}
+
+// bindDropInContent renders the [Service] fragment that resets ExecStart=
+// and re-issues it with the given bind address, for the TEMPLATE-level drop-in
+// (icarus-serve@.service.d/, applies to every %i instance).
+func bindDropInContent(bind string) string {
+	return fmt.Sprintf("[Service]\nExecStart=\nExecStart=%s serve --addr %s:%%i\n", icarusBin, bind)
 }
 
 var dropInDirRE = regexp.MustCompile(`^icarus-serve@(\d+)\.service\.d$`)
@@ -279,6 +288,87 @@ func writeTemplate(ops *fileOps, unitDir, bind string, force bool) error {
 		fmt.Fprintf(os.Stderr, "icky: warning: template %s differs from icky's; keeping existing (use --force to overwrite)\n", path)
 		return nil
 	}
+}
+
+// writeBindDropIn writes the TEMPLATE-level drop-in
+// icarus-serve@.service.d/wg-bind.conf, which applies to every %i instance
+// (unlike an instance-level icarus-serve@<PORT>.service.d/, which takes
+// precedence over it for that one instance). Identical content is a no-op;
+// differing content is an error unless force is set.
+func writeBindDropIn(ops *fileOps, unitDir, bind string, force bool) error {
+	dir := filepath.Join(unitDir, templateDropInDir)
+	target := filepath.Join(dir, bindDropInName)
+	want := bindDropInContent(bind)
+	existing, err := os.ReadFile(target)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return ops.write(target, want)
+	case err != nil:
+		return fmt.Errorf("read %s: %w", target, err)
+	case strings.TrimSpace(string(existing)) == strings.TrimSpace(want):
+		fmt.Fprintf(ops.out, "icky: template drop-in %s unchanged\n", target)
+		return nil
+	case force:
+		fmt.Fprintf(ops.out, "icky: template drop-in %s differs; overwriting (--force)\n", target)
+		return ops.write(target, want)
+	default:
+		return fmt.Errorf("%s already exists with different content; pass --force to overwrite", target)
+	}
+}
+
+// instanceExecStartOverrides scans icarus-serve@<PORT>.service.d/*.conf
+// (per-instance, NOT the template-level dir) for fragments that reset
+// ExecStart=. Such a fragment takes precedence over the template-level bind
+// drop-in for that one instance, which is confusing (if not fatal) once both
+// exist; callers use this to warn, never to delete anything.
+func instanceExecStartOverrides(unitDir string) (map[int][]string, error) {
+	entries, err := os.ReadDir(unitDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", unitDir, err)
+	}
+	res := map[int][]string{}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		m := dropInDirRE.FindStringSubmatch(e.Name())
+		if m == nil {
+			continue
+		}
+		port, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		confs, err := filepath.Glob(filepath.Join(unitDir, e.Name(), "*.conf"))
+		if err != nil {
+			return nil, fmt.Errorf("glob %s: %w", e.Name(), err)
+		}
+		for _, c := range confs {
+			data, err := os.ReadFile(c)
+			if err != nil {
+				continue
+			}
+			if hasExecStartLine(data) {
+				res[port] = append(res[port], c)
+			}
+		}
+	}
+	return res, nil
+}
+
+// hasExecStartLine reports whether a unit fragment contains a line beginning
+// with "ExecStart=" (a bare reset, or a reset followed by a new value).
+func hasExecStartLine(data []byte) bool {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		if strings.HasPrefix(strings.TrimSpace(sc.Text()), "ExecStart=") {
+			return true
+		}
+	}
+	return false
 }
 
 // writeDropIn writes icarus-serve@<PORT>.service.d/override.conf, renaming a

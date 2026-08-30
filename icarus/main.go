@@ -19,13 +19,14 @@ import (
 const basePort = 7654
 
 type options struct {
-	dir      string
-	port     int
-	bind     string
-	dryRun   bool
-	force    bool
-	noEnable bool
-	list     bool
+	dir           string
+	port          int
+	bind          string
+	dryRun        bool
+	force         bool
+	noEnable      bool
+	list          bool
+	genBindDropIn bool
 }
 
 // paths collects the XDG-derived locations icky reads and writes.
@@ -68,11 +69,16 @@ EXAMPLES
   icky --dir ~/Programs/ai/other       # act on another project without cd
   icky --list                          # print the port ledger
   icky --bind 0.0.0.0                  # render the template's --addr as 0.0.0.0:%i (new instances)
+  icky --bind 10.0.0.4 --gen-bind-dropin
+                                        # write a template-level drop-in binding EVERY existing
+                                        # instance to 10.0.0.4; prints the restart commands to run
 
 FILES
   ${XDG_STATE_HOME:-~/.local/state}/icky/ports.json                port ledger
   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service  template unit
   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@<PORT>.service.d/override.conf
+  ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service.d/wg-bind.conf
+                                        # written only by --gen-bind-dropin; applies to every %i
 `)
 	}
 }
@@ -87,6 +93,7 @@ func run(args []string) error {
 	flags.BoolVar(&o.noEnable, "no-enable", false, "write files and ledger only; skip systemctl and HTTP checks")
 	flags.BoolVar(&o.list, "list", false, "print the port ledger and exit")
 	flags.StringVar(&o.bind, "bind", "", "bind address for the unit template's --addr (default: 127.0.0.1); must be an IP literal")
+	flags.BoolVar(&o.genBindDropIn, "gen-bind-dropin", false, "write a TEMPLATE-level drop-in pinning --addr <bind>:%i for every existing instance, then print the restart commands; requires --bind")
 	flags.Usage = usage(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -96,6 +103,9 @@ func run(args []string) error {
 	}
 	if o.port < 0 || o.port > 65535 {
 		return fmt.Errorf("--port %d out of range", o.port)
+	}
+	if o.genBindDropIn && o.bind == "" {
+		return fmt.Errorf("--gen-bind-dropin requires --bind <addr>")
 	}
 	bind := defaultBind
 	if o.bind != "" {
@@ -111,6 +121,9 @@ func run(args []string) error {
 	}
 	if o.list {
 		return listLedger(os.Stdout, p)
+	}
+	if o.genBindDropIn {
+		return genBindDropIn(os.Stdout, p, bind, o)
 	}
 	return bootstrap(os.Stdout, p, o, bind)
 }
@@ -244,4 +257,60 @@ func listLedger(out io.Writer, p paths) error {
 			listeningCell(e.Port), unitState(true, unit))
 	}
 	return tw.Flush()
+}
+
+// genBindDropIn writes the TEMPLATE-level icarus-serve@.service.d/wg-bind.conf
+// drop-in so every EXISTING instance picks up bind on its next restart. It
+// warns (never deletes) about any instance-level drop-in that already resets
+// ExecStart=, since that takes precedence over the template-level one for
+// that single instance. It may run `systemctl --user daemon-reload` (that
+// only refreshes systemd's view of unit files; it does not touch running
+// units) but never starts, stops, restarts, or reloads icarus-serve itself
+// — the restart commands are printed for the user to run.
+func genBindDropIn(out io.Writer, p paths, bind string, o options) error {
+	ops := &fileOps{out: out, dryRun: o.dryRun}
+
+	overrides, err := instanceExecStartOverrides(p.unitDir)
+	if err != nil {
+		return err
+	}
+	overridePorts := make([]int, 0, len(overrides))
+	for port := range overrides {
+		overridePorts = append(overridePorts, port)
+	}
+	sort.Ints(overridePorts)
+	for _, port := range overridePorts {
+		for _, f := range overrides[port] {
+			fmt.Fprintf(out, "icky: warning: %s already resets ExecStart= for icarus-serve@%d.service; "+
+				"the instance-level drop-in takes precedence over the template-level one for that instance. "+
+				"Once the template-level drop-in covers your intent, remove it yourself: rm %s\n", f, port, f)
+		}
+	}
+
+	if err := writeBindDropIn(ops, p.unitDir, bind, o.force); err != nil {
+		return err
+	}
+
+	if err := ops.run("systemctl", "--user", "daemon-reload"); err != nil {
+		return err
+	}
+
+	led, _, err := loadLedger(p.ledger)
+	if err != nil {
+		return err
+	}
+	ports := make([]int, 0, len(led.Projects))
+	for _, e := range led.Projects {
+		ports = append(ports, e.Port)
+	}
+	sort.Ints(ports)
+	if len(ports) == 0 {
+		fmt.Fprintln(out, "icky: no instances in the ledger; nothing to restart")
+		return nil
+	}
+	fmt.Fprintf(out, "icky: bind %s written to the template-level drop-in; restart each instance yourself to pick it up:\n", bind)
+	for _, port := range ports {
+		fmt.Fprintf(out, "  systemctl --user restart icarus-serve@%d.service\n", port)
+	}
+	return nil
 }
