@@ -11,6 +11,9 @@ loopback port (spec: `~/icarus_server.md`). Go stdlib; `go build -o icky .`; bin
     icky --dir PATH     # act on another project without cd
     icky --list         # print the ledger table
     icky --force        # overwrite differing unit files, remap a port, allow $HOME as root
+    icky --bind ADDR    # render the template's --addr as ADDR:%i instead of 127.0.0.1:%i
+    icky --bind ADDR --gen-bind-dropin
+                        # write a template-level drop-in binding EVERY existing instance to ADDR
 
 ## Project root
 Nearest ancestor with `.icarus/`, else `AGENTS.md`/`agents.md`, else `git rev-parse
@@ -27,6 +30,42 @@ base 7654, skipping ports that already listen. A missing ledger is bootstrapped 
 `${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service` (template) and
 `icarus-serve@<PORT>.service.d/override.conf` (`WorkingDirectory=<root>`; legacy `overide.conf` is
 renamed first). Existing-but-different: template → warn and keep, drop-in → error; `--force` overwrites.
+
+## Bind address (`--bind`, `--gen-bind-dropin`)
+By default icky renders `ExecStart=/usr/local/bin/icarus serve --addr 127.0.0.1:%i` — every
+instance is loopback-only. This is the **default-loopback guarantee**: run icky with no `--bind`
+and the rendered template is byte-for-byte what it always was (locked by a golden test,
+`TestRenderTemplateUnit`, in `systemd_test.go`).
+
+- `icky --bind ADDR` validates `ADDR` as an IP literal (`net.ParseIP`) and renders the template's
+  `--addr` as `ADDR:%i`. This only affects the template file icky (re-)writes — a brand-new
+  install, or an existing template overwritten with `--force`. It does **not** touch instances
+  whose template is already on disk and unchanged.
+- `icky --bind ADDR --gen-bind-dropin` is the generator for **existing** instances: it writes a
+  TEMPLATE-level drop-in at `icarus-serve@.service.d/wg-bind.conf` (note: no port digits in the
+  dir name — this applies to every `%i`, unlike an instance-level
+  `icarus-serve@<PORT>.service.d/`) containing:
+  ```
+  [Service]
+  ExecStart=
+  ExecStart=/usr/local/bin/icarus serve --addr ADDR:%i
+  ```
+  The blank `ExecStart=` resets the directive before re-issuing it, per systemd drop-in
+  semantics. Existing-but-different content is an error unless `--force`.
+  - If any instance already has its own `icarus-serve@<PORT>.service.d/*.conf` that also resets
+    `ExecStart=` (instance-level drop-ins win over template-level ones for that one instance),
+    icky **warns** and prints the file to remove — it never deletes it for you.
+  - icky runs `systemctl --user daemon-reload` itself (that only refreshes systemd's view of unit
+    files on disk; no running unit is touched) and then **prints** the restart command for every
+    port in the ledger. icky never starts, stops, restarts, or reloads an `icarus-serve` unit —
+    run the printed commands yourself, e.g.:
+    ```
+    systemctl --user restart icarus-serve@7654.service
+    systemctl --user restart icarus-serve@7655.service
+    ```
+  - `%h` is never emitted by icky's own generated content (the drop-in's `ExecStart=` line uses
+    the literal `/usr/local/bin/icarus`, not a home-relative path) — `%h` is unsupported in this
+    drop-in context on this host.
 
 ## Deviations from the spec (deliberate)
 - `Restart=always` + `RestartSec=3` instead of `on-failure`: the Ctrl-K Shift-R restart tail
