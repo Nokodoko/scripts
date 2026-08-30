@@ -21,6 +21,7 @@ const basePort = 7654
 type options struct {
 	dir      string
 	port     int
+	bind     string
 	dryRun   bool
 	force    bool
 	noEnable bool
@@ -66,6 +67,7 @@ EXAMPLES
   icky --port 7700                     # pin an explicit port for this project
   icky --dir ~/Programs/ai/other       # act on another project without cd
   icky --list                          # print the port ledger
+  icky --bind 0.0.0.0                  # render the template's --addr as 0.0.0.0:%i (new instances)
 
 FILES
   ${XDG_STATE_HOME:-~/.local/state}/icky/ports.json                port ledger
@@ -84,6 +86,7 @@ func run(args []string) error {
 	flags.BoolVar(&o.force, "force", false, "overwrite differing unit files, allow remap, allow $HOME as root")
 	flags.BoolVar(&o.noEnable, "no-enable", false, "write files and ledger only; skip systemctl and HTTP checks")
 	flags.BoolVar(&o.list, "list", false, "print the port ledger and exit")
+	flags.StringVar(&o.bind, "bind", "", "bind address for the unit template's --addr (default: 127.0.0.1); must be an IP literal")
 	flags.Usage = usage(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -94,6 +97,13 @@ func run(args []string) error {
 	if o.port < 0 || o.port > 65535 {
 		return fmt.Errorf("--port %d out of range", o.port)
 	}
+	bind := defaultBind
+	if o.bind != "" {
+		if err := validateBindAddr(o.bind); err != nil {
+			return fmt.Errorf("--bind %w", err)
+		}
+		bind = o.bind
+	}
 
 	p, err := resolvePaths()
 	if err != nil {
@@ -102,7 +112,7 @@ func run(args []string) error {
 	if o.list {
 		return listLedger(os.Stdout, p)
 	}
-	return bootstrap(os.Stdout, p, o)
+	return bootstrap(os.Stdout, p, o, bind)
 }
 
 func resolvePaths() (paths, error) {
@@ -132,8 +142,9 @@ func resolvePaths() (paths, error) {
 }
 
 // bootstrap is the default workflow: resolve root, allocate port, write
-// unit files, persist the ledger, activate.
-func bootstrap(out io.Writer, p paths, o options) error {
+// unit files, persist the ledger, activate. bind is the --addr host the
+// rendered template uses ("127.0.0.1" unless --bind was passed).
+func bootstrap(out io.Writer, p paths, o options, bind string) error {
 	start := o.dir
 	if start == "" {
 		wd, err := os.Getwd()
@@ -179,7 +190,7 @@ func bootstrap(out io.Writer, p paths, o options) error {
 	}
 	fmt.Fprintf(out, "icky: port %d (%s)\n", port, reason)
 
-	if err := writeTemplate(ops, p.unitDir, o.force); err != nil {
+	if err := writeTemplate(ops, p.unitDir, bind, o.force); err != nil {
 		return err
 	}
 	if err := writeDropIn(ops, p.unitDir, port, root, p.home, o.force); err != nil {

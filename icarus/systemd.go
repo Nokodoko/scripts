@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,25 +26,40 @@ const (
 	legacyDropIn  = "overide.conf"
 	systemUnit    = "icarus-serve.service"
 	httpProbeWait = 5 * time.Second
+	defaultBind   = "127.0.0.1"
 )
 
-// templateUnit deviates from the spec deliberately: Restart=always (the
-// Ctrl-K Shift-R restart tail relies on restart after a clean exit),
+// renderTemplateUnit deviates from the spec deliberately: Restart=always
+// (the Ctrl-K Shift-R restart tail relies on restart after a clean exit),
 // RestartSec=3, and an optional user-readable EnvironmentFile because the
 // user manager cannot read root-only /etc/icarus/serve.env.
-const templateUnit = `[Unit]
-Description=icarus serve on port %i
+//
+// bind is the literal address icarus serve binds to; callers must validate
+// it (validateBindAddr) before rendering. The default, "127.0.0.1", renders
+// byte-identical to icky's original hardcoded template.
+func renderTemplateUnit(bind string) string {
+	return fmt.Sprintf(`[Unit]
+Description=icarus serve on port %%i
 After=graphical-session.target
 
 [Service]
-ExecStart=/usr/local/bin/icarus serve --addr 127.0.0.1:%i
-EnvironmentFile=-%h/.config/icarus/serve.env
+ExecStart=/usr/local/bin/icarus serve --addr %s:%%i
+EnvironmentFile=-%%h/.config/icarus/serve.env
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=default.target
-`
+`, bind)
+}
+
+// validateBindAddr reports an error unless addr is an IP literal.
+func validateBindAddr(addr string) error {
+	if net.ParseIP(addr) == nil {
+		return fmt.Errorf("%q is not an IP literal", addr)
+	}
+	return nil
+}
 
 var dropInDirRE = regexp.MustCompile(`^icarus-serve@(\d+)\.service\.d$`)
 
@@ -242,22 +258,23 @@ func normalizeWorkingDirectory(raw, home string) string {
 	return v
 }
 
-// writeTemplate creates the template unit; an existing, differing template
-// is kept (with a warning) unless force is set.
-func writeTemplate(ops *fileOps, unitDir string, force bool) error {
+// writeTemplate creates the template unit rendered for bind; an existing,
+// differing template is kept (with a warning) unless force is set.
+func writeTemplate(ops *fileOps, unitDir, bind string, force bool) error {
 	path := filepath.Join(unitDir, templateName)
+	content := renderTemplateUnit(bind)
 	existing, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return ops.write(path, templateUnit)
+		return ops.write(path, content)
 	case err != nil:
 		return fmt.Errorf("read %s: %w", path, err)
-	case strings.TrimSpace(string(existing)) == strings.TrimSpace(templateUnit):
+	case strings.TrimSpace(string(existing)) == strings.TrimSpace(content):
 		fmt.Fprintf(ops.out, "icky: template %s unchanged\n", path)
 		return nil
 	case force:
 		fmt.Fprintf(ops.out, "icky: template %s differs; overwriting (--force)\n", path)
-		return ops.write(path, templateUnit)
+		return ops.write(path, content)
 	default:
 		fmt.Fprintf(os.Stderr, "icky: warning: template %s differs from icky's; keeping existing (use --force to overwrite)\n", path)
 		return nil
