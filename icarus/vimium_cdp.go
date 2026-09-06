@@ -21,10 +21,13 @@ const (
 	// activation, but Runtime.evaluate works, which is all this needs).
 	devtoolsAddr = "127.0.0.1:9222"
 	// wsGUID is the RFC 6455 handshake constant.
-	wsGUID       = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	cdpTimeout   = 3 * time.Second
-	cdpListLimit = 4 << 20
-	wsMaxFrame   = 8 << 20
+	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	// cdpTimeout bounds discovery and the dial; cdpEvaluateTimeout is a fresh
+	// budget for the round-trip, which may first have to wake the worker.
+	cdpTimeout         = 3 * time.Second
+	cdpEvaluateTimeout = 5 * time.Second
+	cdpListLimit       = 4 << 20
+	wsMaxFrame         = 8 << 20
 
 	wsOpText  byte = 0x1
 	wsOpClose byte = 0x8
@@ -61,6 +64,14 @@ func (c *vimiumCDP) Apply(rules []vimiumRule, port int) (string, error) {
 	}
 	defer conn.Close()
 
+	// The dial budget covered the TCP connect and the HTTP upgrade; the
+	// round-trip gets its own, since it may have to wake a sleeping MV3
+	// service worker before the storage write even starts. Sharing one
+	// absolute deadline risked expiring mid-round-trip with the write already
+	// landed in the browser but no chrome.runtime.reload() to make it live.
+	if err := conn.extendDeadline(cdpEvaluateTimeout); err != nil {
+		return "", err
+	}
 	raw, err := conn.evaluate(1, vimiumExclusionJS(rules), true)
 	if err != nil {
 		return "", err
@@ -231,6 +242,15 @@ func wsDial(rawURL string, timeout time.Duration) (*wsConn, error) {
 func wsAccept(key string) string {
 	sum := sha1.Sum([]byte(key + wsGUID))
 	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// extendDeadline resets the connection's absolute deadline to now+d, giving
+// the next exchange its own budget instead of the remainder of the dial's.
+func (w *wsConn) extendDeadline(d time.Duration) error {
+	if err := w.c.SetDeadline(time.Now().Add(d)); err != nil {
+		return fmt.Errorf("websocket deadline: %w", err)
+	}
+	return nil
 }
 
 func (w *wsConn) Close() error {
