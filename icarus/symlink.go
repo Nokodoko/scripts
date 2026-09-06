@@ -61,25 +61,31 @@ func resolveMetaRoot(led *ledger, override string) (root, how string, err error)
 	return "", "", nil
 }
 
-// symlinkProject maintains the meta root's Projects/ view for this project.
-// An unresolvable meta root is a notice, never an error: the symlink is a
-// convenience view, not part of the port assignment.
-func symlinkProject(ops *fileOps, led *ledger, root string, port int, o options) error {
-	metaRoot, how, err := resolveMetaRoot(led, o.metaRoot)
-	if err != nil {
-		return err
-	}
+// symlinkProject maintains the meta root's Projects/ view for this project,
+// taking the meta root resolveMetaRoot already validated (empty = none could
+// be resolved).
+//
+// It returns nothing on purpose. By the time it runs, the unit files and the
+// ledger are already committed and the instance is enabled, so every
+// operational failure — an unreadable Projects/, an unwritable meta root, a
+// link that vanished between Lstat and Readlink — is narrated as a notice
+// instead of failing an init that otherwise succeeded. The one fatal case,
+// an unusable --meta-root, is a usage error caught by resolveMetaRoot before
+// anything is written.
+func symlinkProject(ops *fileOps, metaRoot, how, root string, port int, force bool) {
 	if metaRoot == "" {
 		fmt.Fprintf(ops.out, "icky: notice: no meta root (no ledger row named %q and none on port %d); "+
 			"skipping the Projects/ symlink (pass --meta-root DIR)\n", "icarus", basePort)
-		return nil
+		return
 	}
 	if metaRoot == root {
 		fmt.Fprintf(ops.out, "icky: meta root is this project; skipping the Projects/ symlink\n")
-		return nil
+		return
 	}
 	fmt.Fprintf(ops.out, "icky: meta root %s (via %s)\n", metaRoot, how)
-	return linkProject(ops, metaRoot, root, port, o.force)
+	if err := linkProject(ops, metaRoot, root, port, force); err != nil {
+		fmt.Fprintf(ops.out, "icky: notice: Projects/ symlink skipped: %v\n", err)
+	}
 }
 
 // linkProject creates <metaRoot>/Projects/<base(root)> -> root. A base-name

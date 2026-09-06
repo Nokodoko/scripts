@@ -39,8 +39,11 @@ Also `<meta-root>/Projects/<name>` (a symlink; see Init side-effects).
 
 ## Init side-effects
 After the port is assigned and the instance activated, `icky` runs three side-effects. Each is
-narrated on stdout, each has an opt-out, and none of them can fail the init — a side-effect that
-cannot complete prints a notice and the run still succeeds. `--dry-run` narrates all three and
+narrated on stdout and each has an opt-out. None of them can fail an init whose unit and ledger
+work already succeeded: a side-effect that cannot complete — an unwritable meta root, a browser
+that is not running, an instance that will not answer — prints a notice and the run still exits 0.
+The one exception is a *usage* error: an unusable `--meta-root` (missing, or not a directory) is
+validated up front and aborts before anything at all is written. `--dry-run` narrates all three and
 writes nothing (read-only probes only).
 
 ### 1. `Projects/` symlink (`--meta-root`, `--no-symlink`)
@@ -49,7 +52,9 @@ the icarus repo a human-facing index of every registered project (the icarus met
 ledger, not these links — `Projects/` is a mirror, gitignored, per-host).
 
 - The meta root is `--meta-root` if given, else the ledger row whose base name is `icarus`, else
-  the row on port 7654. If neither resolves, `icky` prints a notice and skips.
+  the row on port 7654. If neither resolves, `icky` prints a notice and skips. An explicit
+  `--meta-root` that does not exist (or is not a directory) is a usage error, checked before any
+  file is written.
 - **Only a symlink already pointing at THIS root is ever replaced** (and only with `--force`).
   A real file or directory in the way is refused with a notice — remove it yourself.
 - Base-name collision with a link owned by another project → the link is named `<base>-<port>`.

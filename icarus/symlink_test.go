@@ -176,6 +176,53 @@ func TestLinkProject(t *testing.T) {
 	}
 }
 
+// TestSymlinkProjectNeverFailsInit covers the contract the README states: by
+// the time the symlink runs the unit and ledger are committed, so every
+// operational failure is a notice. Here Projects/ is a regular file, so the
+// Lstat below it fails with ENOTDIR rather than "not exist".
+func TestSymlinkProjectNeverFailsInit(t *testing.T) {
+	base := t.TempDir()
+	meta := filepath.Join(base, "meta")
+	root := filepath.Join(base, "proj")
+	for _, d := range []string{meta, root} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(meta, projectsDirName), []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	symlinkProject(&fileOps{out: &buf}, meta, "test", root, 7700, false)
+	if !strings.Contains(buf.String(), "notice: Projects/ symlink skipped") {
+		t.Fatalf("output %q does not demote the failure to a notice", buf.String())
+	}
+}
+
+// TestSymlinkProjectSkips covers the two non-failure skips: no meta root at
+// all, and a meta root that IS this project.
+func TestSymlinkProjectSkips(t *testing.T) {
+	tests := []struct {
+		name     string
+		metaRoot string
+		root     string
+		want     string
+	}{
+		{"no meta root", "", "/p", "no meta root"},
+		{"meta root is this project", "/p", "/p", "meta root is this project"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			symlinkProject(&fileOps{out: &buf}, tc.metaRoot, "test", tc.root, 7700, false)
+			if !strings.Contains(buf.String(), tc.want) {
+				t.Fatalf("output %q does not contain %q", buf.String(), tc.want)
+			}
+		})
+	}
+}
+
 // TestLinkProjectDryRun proves --dry-run narrates the ln -s and writes
 // nothing at all — not even the Projects/ directory.
 func TestLinkProjectDryRun(t *testing.T) {

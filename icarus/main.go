@@ -5,10 +5,13 @@
 // icarus-serve@.service template plus a per-instance WorkingDirectory
 // drop-in, and enables icarus-serve@<PORT>.service.
 //
-// Registration then runs three side-effects, each with an opt-out and none of
-// which can fail the init: the project is linked into the meta root's
-// Projects/ view, Vimium-C gets exclusion rules for the new port, and the
-// instance is assigned a UI theme no other instance is wearing.
+// Registration then runs three side-effects, each with an opt-out: the
+// project is linked into the meta root's Projects/ view, Vimium-C gets
+// exclusion rules for the new port, and the instance is assigned a UI theme
+// no other instance is wearing. None of them can fail an init whose unit and
+// ledger work already succeeded — an operational failure is narrated as a
+// notice. Usage errors (an unusable --meta-root) are validated up front,
+// before anything is written.
 package main
 
 import (
@@ -228,6 +231,16 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 	port := alloc.Port
 	fmt.Fprintf(out, "icky: port %d (%s)\n", port, alloc.Reason)
 
+	// Resolved before anything is written: an unusable --meta-root is a usage
+	// error, and must not surface only after the unit and ledger are committed.
+	metaRoot, metaHow := "", ""
+	if !o.noSymlink {
+		metaRoot, metaHow, err = resolveMetaRoot(led, o.metaRoot)
+		if err != nil {
+			return err
+		}
+	}
+
 	theme := ""
 	if o.noTheme {
 		theme = currentDropInTheme(p.unitDir, port, p.home)
@@ -267,8 +280,8 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 
 	if o.noSymlink {
 		fmt.Fprintln(out, "icky: --no-symlink: skipping the Projects/ symlink")
-	} else if err := symlinkProject(ops, led, root, port, o); err != nil {
-		return err
+	} else {
+		symlinkProject(ops, metaRoot, metaHow, root, port, o.force)
 	}
 
 	switch {
