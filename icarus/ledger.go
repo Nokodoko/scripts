@@ -156,42 +156,55 @@ func knownPorts(l *ledger, dropins map[int]dropIn) map[int]string {
 	return known
 }
 
+// allocation is the outcome of assigning a port to one project. New reports
+// whether the project did NOT already hold this port — the gate for the
+// one-shot side-effects (a fresh instance needs Vimium-C exclusion rules; a
+// re-run of an already-registered project does not).
+type allocation struct {
+	Port   int
+	Reason string
+	New    bool
+}
+
 // allocate picks the port for root. Same project reuses its port; an
 // explicit --port must not belong to another project or be listening; a
 // new project gets max(known)+1 (min basePort), skipping listening ports.
-func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, force bool) (int, string, error) {
+func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, force bool) (allocation, error) {
 	known := knownPorts(l, dropins)
 	cur, has := l.Projects[root]
+	fail := func(err error) (allocation, error) { return allocation{}, err }
 
 	if explicit != 0 {
 		if owner, ok := known[explicit]; ok && owner != root {
-			return 0, "", fmt.Errorf("port %d is already mapped to %s", explicit, owner)
+			return fail(fmt.Errorf("port %d is already mapped to %s", explicit, owner))
 		}
 		if has && cur.Port == explicit {
-			return explicit, "explicit --port, matches ledger", nil
+			return allocation{Port: explicit, Reason: "explicit --port, matches ledger"}, nil
 		}
 		if has && !force {
-			return 0, "", fmt.Errorf("project is already mapped to port %d; pass --force to remap to %d", cur.Port, explicit)
+			return fail(fmt.Errorf("project is already mapped to port %d; pass --force to remap to %d", cur.Port, explicit))
 		}
 		lst, err := listening(explicit)
 		if err != nil {
-			return 0, "", err
+			return fail(err)
 		}
 		if lst {
-			return 0, "", fmt.Errorf("port %d is already listening", explicit)
+			return fail(fmt.Errorf("port %d is already listening", explicit))
 		}
 		if has {
-			return explicit, fmt.Sprintf("explicit --port, remapped from %d; disable the old instance with: systemctl --user disable --now icarus-serve@%d.service", cur.Port, cur.Port), nil
+			return allocation{Port: explicit, New: true, Reason: fmt.Sprintf(
+				"explicit --port, remapped from %d; disable the old instance with: systemctl --user disable --now icarus-serve@%d.service",
+				cur.Port, cur.Port)}, nil
 		}
-		return explicit, "explicit --port", nil
+		return allocation{Port: explicit, Reason: "explicit --port", New: true}, nil
 	}
 
 	if has {
-		return cur.Port, "reused from ledger", nil
+		return allocation{Port: cur.Port, Reason: "reused from ledger"}, nil
 	}
 	for _, port := range sortedKeys(known) {
 		if known[port] == root {
-			return port, "reused from existing drop-in", nil
+			return allocation{Port: port, Reason: "reused from existing drop-in"}, nil
 		}
 	}
 
@@ -205,15 +218,15 @@ func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, forc
 		if _, taken := known[next]; !taken {
 			lst, err := listening(next)
 			if err != nil {
-				return 0, "", err
+				return fail(err)
 			}
 			if !lst {
-				return next, "allocated", nil
+				return allocation{Port: next, Reason: "allocated", New: true}, nil
 			}
 		}
 		next++
 	}
-	return 0, "", fmt.Errorf("no free port found above %d", basePort)
+	return fail(fmt.Errorf("no free port found above %d", basePort))
 }
 
 // listening reports whether 127.0.0.1:port already has a listener, by

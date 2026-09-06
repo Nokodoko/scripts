@@ -27,6 +27,7 @@ type options struct {
 	force         bool
 	noEnable      bool
 	noSymlink     bool
+	noVimium      bool
 	list          bool
 	genBindDropIn bool
 }
@@ -100,6 +101,7 @@ func run(args []string) error {
 	flags.BoolVar(&o.list, "list", false, "print the port ledger and exit")
 	flags.StringVar(&o.metaRoot, "meta-root", "", "icarus repo whose Projects/ receives the symlink (default: ledger row named \"icarus\", else the port-7654 row)")
 	flags.BoolVar(&o.noSymlink, "no-symlink", false, "skip the <meta-root>/Projects/<name> symlink side-effect")
+	flags.BoolVar(&o.noVimium, "no-vimium", false, "skip the Vimium-C exclusion rules for a newly allocated port")
 	flags.StringVar(&o.bind, "bind", "", "bind address for the unit template's --addr (default: 127.0.0.1); must be an IP literal")
 	flags.BoolVar(&o.genBindDropIn, "gen-bind-dropin", false, "write a TEMPLATE-level drop-in pinning --addr <bind>:%i for every existing instance, then print the restart commands; requires --bind")
 	flags.Usage = usage(flags)
@@ -205,11 +207,12 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 		fmt.Fprintf(out, "icky: ledger %s missing; imported %d assignment(s) from %s\n", p.ledger, n, p.unitDir)
 	}
 
-	port, reason, err := allocate(led, dropins, root, o.port, o.force)
+	alloc, err := allocate(led, dropins, root, o.port, o.force)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "icky: port %d (%s)\n", port, reason)
+	port := alloc.Port
+	fmt.Fprintf(out, "icky: port %d (%s)\n", port, alloc.Reason)
 
 	if err := writeTemplate(ops, p.unitDir, bind, o.force); err != nil {
 		return err
@@ -233,6 +236,16 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 		fmt.Fprintln(out, "icky: --no-symlink: skipping the Projects/ symlink")
 	} else if err := symlinkProject(ops, led, root, port, o); err != nil {
 		return err
+	}
+
+	switch {
+	case o.noVimium:
+		fmt.Fprintln(out, "icky: --no-vimium: skipping the Vimium-C exclusion rules")
+	case !alloc.New:
+		// Nothing to say: this project already held this port, so its rules
+		// were installed when it was first registered.
+	default:
+		applyVimium(ops, port, &vimiumPrinter{ops: ops})
 	}
 
 	fmt.Fprintf(out, "icky: %s → http://localhost:%d/ (icarus-serve@%d.service)\n", root, port, port)
