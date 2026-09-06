@@ -4,6 +4,11 @@
 // project a stable loopback port recorded in a persistent ledger, writes the
 // icarus-serve@.service template plus a per-instance WorkingDirectory
 // drop-in, and enables icarus-serve@<PORT>.service.
+//
+// Registration then runs three side-effects, each with an opt-out and none of
+// which can fail the init: the project is linked into the meta root's
+// Projects/ view, Vimium-C gets exclusion rules for the new port, and the
+// instance is assigned a UI theme no other instance is wearing.
 package main
 
 import (
@@ -58,7 +63,9 @@ func usage(flags *flag.FlagSet) func() {
 
 Resolves the project root from the current directory, assigns it a stable
 loopback port, writes the icarus-serve@.service template plus a per-instance
-WorkingDirectory drop-in, and enables icarus-serve@<PORT>.service.
+WorkingDirectory drop-in, and enables icarus-serve@<PORT>.service. It then
+links the project into the meta root's Projects/ view, adds Vimium-C exclusion
+rules for the new port, and assigns the instance an unused UI theme.
 
 USAGE
   icky [flags]

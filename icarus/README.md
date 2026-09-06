@@ -14,6 +14,10 @@ loopback port (spec: `~/icarus_server.md`). Go stdlib; `go build -o icky .`; bin
     icky --bind ADDR    # render the template's --addr as ADDR:%i instead of 127.0.0.1:%i
     icky --bind ADDR --gen-bind-dropin
                         # write a template-level drop-in binding EVERY existing instance to ADDR
+    icky --meta-root DIR  # repo whose Projects/ receives this project's symlink
+    icky --theme NAME     # pin this instance's UI theme
+    icky --no-symlink / --no-vimium / --no-theme
+                        # opt out of an individual init side-effect
 
 ## Project root
 Nearest ancestor with `.icarus/`, else `AGENTS.md`/`agents.md`, else `git rev-parse
@@ -21,15 +25,74 @@ Nearest ancestor with `.icarus/`, else `AGENTS.md`/`agents.md`, else `git rev-pa
 `.icarus`); `$HOME` as root is refused unless `--force`.
 
 ## Ledger and port scheme
-`${XDG_STATE_HOME:-~/.local/state}/icky/ports.json` maps project root → port (flock on
+`${XDG_STATE_HOME:-~/.local/state}/icky/ports.json` maps project root → port (and theme; flock on
 `ports.json.lock`, atomic temp+rename). Same project → same port; new project → max(known)+1,
 base 7654, skipping ports that already listen. A missing ledger is bootstrapped from existing
 `icarus-serve@<PORT>.service.d/*.conf` drop-ins whose WorkingDirectory exists (stale: warn+skip).
 
 ## Files written
 `${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service` (template) and
-`icarus-serve@<PORT>.service.d/override.conf` (`WorkingDirectory=<root>`; legacy `overide.conf` is
-renamed first). Existing-but-different: template → warn and keep, drop-in → error; `--force` overwrites.
+`icarus-serve@<PORT>.service.d/override.conf` (`WorkingDirectory=<root>`, plus
+`Environment=ICARUS_UI_THEME=<name>` unless `--no-theme`; legacy `overide.conf` is renamed first).
+Existing-but-different: template → warn and keep, drop-in → error; `--force` overwrites.
+Also `<meta-root>/Projects/<name>` (a symlink; see Init side-effects).
+
+## Init side-effects
+After the port is assigned and the instance activated, `icky` runs three side-effects. Each is
+narrated on stdout, each has an opt-out, and none of them can fail the init — a side-effect that
+cannot complete prints a notice and the run still succeeds. `--dry-run` narrates all three and
+writes nothing (read-only probes only).
+
+### 1. `Projects/` symlink (`--meta-root`, `--no-symlink`)
+`<meta-root>/Projects/<basename(root)>` is created as a symlink to the real project root, giving
+the icarus repo a human-facing index of every registered project (the icarus meta tier reads the
+ledger, not these links — `Projects/` is a mirror, gitignored, per-host).
+
+- The meta root is `--meta-root` if given, else the ledger row whose base name is `icarus`, else
+  the row on port 7654. If neither resolves, `icky` prints a notice and skips.
+- **Only a symlink already pointing at THIS root is ever replaced** (and only with `--force`).
+  A real file or directory in the way is refused with a notice — remove it yourself.
+- Base-name collision with a link owned by another project → the link is named `<base>-<port>`.
+- Idempotent: a link already pointing here is left alone.
+
+### 2. Vimium-C exclusion rules (`--no-vimium`)
+A new instance needs Vimium-C disabled on both loopback spellings of its port, or every icarus
+keybind fights the extension. `icky` installs two rules with empty `passKeys` (fully disabled):
+`:http://localhost:<PORT>/` and `:http://127.0.0.1:<PORT>/` (the leading `:` is Vimium-C's literal
+URL-prefix match, not a regex). **Only on a NEW allocation** — re-running `icky` in an
+already-registered project says nothing.
+
+Both rules and the options page (`chrome-extension://hfjbmagddngcpeloejdejnfgbamkjaeg/pages/options.html`)
+are always printed, so the rules can be pasted by hand whatever happens. Two mechanisms are then
+tried in order:
+
+- **(a) CDP** — `GET 127.0.0.1:9222/json/list` picks Vimium-C's `service_worker` target; a
+  stdlib-only RFC 6455 client carries one `Runtime.evaluate` that appends the missing patterns to
+  `chrome.storage.local`'s `exclusionRules`. Idempotent: existing patterns are never duplicated and
+  rules you added are never touched. The MV3 worker registers no `storage.onChanged` listener, so
+  when something was added `icky` fires `chrome.runtime.reload()` and lets the socket drop — that
+  is the success path.
+- **(b) print + notify** — the fallback when Vivaldi is closed or exposes no Vimium-C worker: a
+  dunst notification (icarus icon) points at the options page. A missing `notify-send` is skipped
+  silently.
+
+New mechanisms plug in at the `vimiumApplier` seam; `applyVimium` tries each in order and falls
+through on error.
+
+### 3. Distinct UI theme (`--theme`, `--no-theme`)
+Every instance gets its own palette, so a browser tab identifies the project. Roster order:
+`tokyonight, gruvbox, dracula, catppuccin-mocha, nord, rose-pine, kanagawa, solarized-dark`.
+
+- Each registered instance is probed concurrently (`GET /config` → `ui.theme`, 1s ceiling) for the
+  theme it is actually wearing; variants fold onto their roster entry (`tokyonight-storm` →
+  `tokyonight`). An instance that does not answer falls back to the theme in its ledger row.
+- The first roster theme nobody is wearing wins; once all eight are taken the pick round-robins by
+  ledger order. A project that already has a recorded theme keeps it (re-runs are idempotent).
+- The choice is recorded in the ledger (`"theme"`, additive — older ledgers without it still load)
+  and written into the per-instance drop-in as `Environment=ICARUS_UI_THEME=<name>`, which icarus
+  honours over `[ui].theme`. The **template** unit is untouched.
+- A drop-in of `icky`'s own shape is refreshed in place when the theme changes; one you extended by
+  hand is left alone. `--no-theme` keeps whatever the drop-in already sets.
 
 ## Bind address (`--bind`, `--gen-bind-dropin`)
 By default icky renders `ExecStart=/usr/local/bin/icarus serve --addr 127.0.0.1:%i` — every
