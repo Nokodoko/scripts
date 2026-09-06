@@ -21,10 +21,16 @@ func TestCanonicalTheme(t *testing.T) {
 		{"gruvbox variant", "gruvbox-dark", "gruvbox"},
 		{"hyphenated roster entry", "catppuccin-mocha", "catppuccin-mocha"},
 		{"hyphenated roster entry rose-pine", "rose-pine", "rose-pine"},
+		{"variant of a hyphenated entry", "rose-pine-dawn", "rose-pine"},
+		{"another variant of a hyphenated entry", "rose-pine-moon", "rose-pine"},
+		{"longest roster entry wins", "catppuccin-mocha-hard", "catppuccin-mocha"},
+		{"unknown sibling of a hyphenated entry", "catppuccin-latte", ""},
+		{"multi-hyphen variant of a plain entry", "gruvbox-material-hard", "gruvbox"},
 		{"case and space insensitive", "  GruvBox-Light ", "gruvbox"},
 		{"unknown", "monokai", ""},
 		{"unknown variant", "monokai-pro", ""},
 		{"empty", "", ""},
+		{"bare hyphens", "---", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

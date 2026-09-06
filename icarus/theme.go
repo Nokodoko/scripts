@@ -30,18 +30,22 @@ var themeRoster = []string{
 const themeProbeTimeout = time.Second
 
 // canonicalTheme folds a reported theme name onto its roster entry:
-// "tokyonight-storm" and "gruvbox-dark" are variants of the roster's
-// "tokyonight" and "gruvbox". A name outside the roster returns "".
+// "tokyonight-storm" and "gruvbox-dark" are variants of "tokyonight" and
+// "gruvbox", and "rose-pine-dawn" is a variant of the hyphenated "rose-pine".
+// Successively shorter hyphen-delimited prefixes are tried, so the LONGEST
+// matching roster entry wins and a variant of a hyphenated entry can never
+// fold onto the wrong family (or, as when only the first hyphen was
+// considered, onto nothing at all). A name outside the roster returns "".
 func canonicalTheme(name string) string {
-	n := strings.ToLower(strings.TrimSpace(name))
-	if n == "" {
-		return ""
-	}
-	if slices.Contains(themeRoster, n) {
-		return n
-	}
-	if base, _, ok := strings.Cut(n, "-"); ok && slices.Contains(themeRoster, base) {
-		return base
+	for n := strings.ToLower(strings.TrimSpace(name)); n != ""; {
+		if slices.Contains(themeRoster, n) {
+			return n
+		}
+		cut := strings.LastIndex(n, "-")
+		if cut < 0 {
+			return ""
+		}
+		n = n[:cut]
 	}
 	return ""
 }
