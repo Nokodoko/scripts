@@ -79,8 +79,60 @@ type dropIn struct {
 	File string // the .conf that supplied it
 }
 
-func dropInContent(root string) string {
-	return "[Service]\nWorkingDirectory=" + root + "\n"
+// themeEnvPrefix is the per-instance theme override icarus reads at config
+// resolution; it wins over [ui].theme for this one serve process
+// (DECIDE-T5-PERINSTANCE).
+const themeEnvPrefix = "Environment=ICARUS_UI_THEME="
+
+// dropInContent renders the per-instance drop-in. An empty theme omits the
+// Environment= line entirely, leaving the drop-in byte-identical to what icky
+// wrote before themes existed.
+func dropInContent(root, theme string) string {
+	s := "[Service]\nWorkingDirectory=" + root + "\n"
+	if theme != "" {
+		s += themeEnvPrefix + theme + "\n"
+	}
+	return s
+}
+
+// ickyDropInShape reports whether data is a drop-in of exactly the shape icky
+// writes — a [Service] section with one WorkingDirectory= and at most one
+// ICARUS_UI_THEME — and returns those two values. A drop-in the user extended
+// by hand returns ok=false, so icky leaves it alone instead of rewriting it.
+func ickyDropInShape(data []byte, home string) (root, theme string, ok bool) {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	seenRoot := false
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "" || line == "[Service]":
+		case strings.HasPrefix(line, "WorkingDirectory="):
+			if seenRoot {
+				return "", "", false
+			}
+			root = normalizeWorkingDirectory(strings.TrimPrefix(line, "WorkingDirectory="), home)
+			seenRoot = true
+		case strings.HasPrefix(line, themeEnvPrefix):
+			if theme != "" {
+				return "", "", false
+			}
+			theme = strings.TrimSpace(strings.TrimPrefix(line, themeEnvPrefix))
+		default:
+			return "", "", false
+		}
+	}
+	return root, theme, seenRoot
+}
+
+// currentDropInTheme returns the ICARUS_UI_THEME an instance's drop-in
+// already carries, so --no-theme can leave an existing assignment untouched.
+func currentDropInTheme(unitDir string, port int, home string) string {
+	data, err := os.ReadFile(filepath.Join(unitDir, fmt.Sprintf("icarus-serve@%d.service.d", port), dropInName))
+	if err != nil {
+		return ""
+	}
+	_, theme, _ := ickyDropInShape(data, home)
+	return theme
 }
 
 // fileOps performs (or, in dry-run mode, narrates) filesystem writes and
@@ -182,6 +234,14 @@ func (f *fileOps) saveLedger(path string, led *ledger) error {
 	}
 	fmt.Fprintf(f.out, "icky: wrote ledger %s\n", path)
 	return nil
+}
+
+// orNone renders an empty theme as "(none)" in narration.
+func orNone(s string) string {
+	if s == "" {
+		return "(none)"
+	}
+	return s
 }
 
 func indent(s string) string {
@@ -399,10 +459,11 @@ func hasExecStartLine(data []byte) bool {
 }
 
 // writeDropIn writes icarus-serve@<PORT>.service.d/override.conf, renaming a
-// legacy overide.conf first. Identical content, or an existing drop-in whose
-// normalized WorkingDirectory already selects root, is a no-op; a different
-// WorkingDirectory is an error unless force is set.
-func writeDropIn(ops *fileOps, unitDir string, port int, root, home string, force bool) error {
+// legacy overide.conf first. Identical content is a no-op; a drop-in of
+// icky's own shape that already selects root is refreshed so its
+// ICARUS_UI_THEME tracks the ledger; a hand-extended drop-in selecting root is
+// kept as-is; a different WorkingDirectory is an error unless force is set.
+func writeDropIn(ops *fileOps, unitDir string, port int, root, home, theme string, force bool) error {
 	dir := filepath.Join(unitDir, fmt.Sprintf("icarus-serve@%d.service.d", port))
 	legacy := filepath.Join(dir, legacyDropIn)
 	target := filepath.Join(dir, dropInName)
@@ -429,7 +490,7 @@ func writeDropIn(ops *fileOps, unitDir string, port int, root, home string, forc
 		}
 	}
 
-	want := dropInContent(root)
+	want := dropInContent(root, theme)
 	cur, hasCur := workingDirectoryOf(targetData, home)
 	switch {
 	case !hasTarget:
@@ -438,6 +499,10 @@ func writeDropIn(ops *fileOps, unitDir string, port int, root, home string, forc
 		fmt.Fprintf(ops.out, "icky: drop-in %s unchanged\n", target)
 		return nil
 	case hasCur && cur == root:
+		if _, was, own := ickyDropInShape(targetData, home); own {
+			fmt.Fprintf(ops.out, "icky: drop-in %s: ICARUS_UI_THEME %s -> %s\n", target, orNone(was), orNone(theme))
+			return ops.write(target, want)
+		}
 		fmt.Fprintf(ops.out, "icky: drop-in %s already selects %s (different syntax); keeping as-is\n", target, root)
 		return nil
 	case force:

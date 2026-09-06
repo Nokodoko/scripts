@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"text/tabwriter"
 )
 
@@ -28,6 +29,8 @@ type options struct {
 	noEnable      bool
 	noSymlink     bool
 	noVimium      bool
+	noTheme       bool
+	theme         string
 	list          bool
 	genBindDropIn bool
 }
@@ -72,6 +75,8 @@ EXAMPLES
   icky --dir ~/Programs/ai/other       # act on another project without cd
   icky --list                          # print the port ledger
   icky --no-symlink                    # skip the <meta-root>/Projects/ symlink side-effect
+  icky --theme nord                    # pin this instance's UI theme
+  icky --no-vimium --no-theme          # port + units + symlink only
   icky --meta-root ~/Programs/ai/icarus
                                         # pin the repo whose Projects/ receives the symlink
   icky --bind 0.0.0.0                  # render the template's --addr as 0.0.0.0:%i (new instances)
@@ -102,6 +107,8 @@ func run(args []string) error {
 	flags.StringVar(&o.metaRoot, "meta-root", "", "icarus repo whose Projects/ receives the symlink (default: ledger row named \"icarus\", else the port-7654 row)")
 	flags.BoolVar(&o.noSymlink, "no-symlink", false, "skip the <meta-root>/Projects/<name> symlink side-effect")
 	flags.BoolVar(&o.noVimium, "no-vimium", false, "skip the Vimium-C exclusion rules for a newly allocated port")
+	flags.StringVar(&o.theme, "theme", "", "pin this instance's UI theme instead of picking the first unused one")
+	flags.BoolVar(&o.noTheme, "no-theme", false, "skip the theme assignment (keeps whatever the drop-in already sets)")
 	flags.StringVar(&o.bind, "bind", "", "bind address for the unit template's --addr (default: 127.0.0.1); must be an IP literal")
 	flags.BoolVar(&o.genBindDropIn, "gen-bind-dropin", false, "write a TEMPLATE-level drop-in pinning --addr <bind>:%i for every existing instance, then print the restart commands; requires --bind")
 	flags.Usage = usage(flags)
@@ -214,13 +221,32 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 	port := alloc.Port
 	fmt.Fprintf(out, "icky: port %d (%s)\n", port, alloc.Reason)
 
+	theme := ""
+	if o.noTheme {
+		theme = currentDropInTheme(p.unitDir, port, p.home)
+		fmt.Fprintf(out, "icky: --no-theme: leaving the theme as %s\n", orNone(theme))
+	} else {
+		var why string
+		theme, why = pickTheme(led, root, o.theme)
+		fmt.Fprintf(out, "icky: theme %s (%s)\n", theme, why)
+		if canonicalTheme(theme) == "" {
+			fmt.Fprintf(os.Stderr, "icky: warning: %q is not in icky's roster (%s); "+
+				"icarus falls back to its default palette if it does not know it\n",
+				theme, strings.Join(themeRoster, ", "))
+		}
+	}
+
 	if err := writeTemplate(ops, p.unitDir, bind, o.force); err != nil {
 		return err
 	}
-	if err := writeDropIn(ops, p.unitDir, port, root, p.home, o.force); err != nil {
+	if err := writeDropIn(ops, p.unitDir, port, root, p.home, theme, o.force); err != nil {
 		return err
 	}
-	if led.assign(root, port) || !exists {
+	changed := led.assign(root, port)
+	if led.setTheme(root, theme) {
+		changed = true
+	}
+	if changed || !exists {
 		if err := ops.saveLedger(p.ledger, led); err != nil {
 			return err
 		}

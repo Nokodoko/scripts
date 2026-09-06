@@ -15,11 +15,14 @@ import (
 	"time"
 )
 
-// entry is one ledger row: a project root's port assignment.
+// entry is one ledger row: a project root's port assignment. Theme is
+// additive — a row written before themes existed simply has none, and older
+// readers ignore the field.
 type entry struct {
 	Port       int       `json:"port"`
 	AssignedAt time.Time `json:"assigned_at"`
 	Source     string    `json:"source,omitempty"` // "icky" or "import"
+	Theme      string    `json:"theme,omitempty"`
 }
 
 // ledger maps absolute, symlink-resolved project roots to ports.
@@ -113,12 +116,27 @@ func (l *ledger) save(path string) error {
 	return nil
 }
 
-// assign records root -> port and reports whether the ledger changed.
+// assign records root -> port and reports whether the ledger changed. A
+// remap keeps the project's theme: the palette identifies the project, not
+// the port.
 func (l *ledger) assign(root string, port int) bool {
-	if e, ok := l.Projects[root]; ok && e.Port == port {
+	prev, had := l.Projects[root]
+	if had && prev.Port == port {
 		return false
 	}
-	l.Projects[root] = entry{Port: port, AssignedAt: time.Now().UTC(), Source: "icky"}
+	l.Projects[root] = entry{Port: port, AssignedAt: time.Now().UTC(), Source: "icky", Theme: prev.Theme}
+	return true
+}
+
+// setTheme records root's theme and reports whether the ledger changed. A
+// root with no row yet is ignored; assign runs first.
+func (l *ledger) setTheme(root, theme string) bool {
+	e, ok := l.Projects[root]
+	if !ok || theme == "" || e.Theme == theme {
+		return false
+	}
+	e.Theme = theme
+	l.Projects[root] = e
 	return true
 }
 
