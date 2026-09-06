@@ -142,16 +142,18 @@ func TestProbeThemeAt(t *testing.T) {
 	})
 }
 
-// TestUsedThemes covers the sweep the pick depends on: a live answer wins, an
-// instance that will not answer falls back to its ledger row, variants fold,
-// and the project doing the asking is excluded from its own survey.
+// TestUsedThemes covers the sweep the pick depends on: it is the UNION of
+// what the ledger recorded and what the instances report, so an assignment is
+// never lost just because the instance holding it answers something else (or
+// answers at all). Variants fold, unknown names drop, and the project doing
+// the asking is excluded from the ledger side so it can keep its own palette.
 func TestUsedThemes(t *testing.T) {
 	led := newLedger()
-	led.Projects["/live"] = entry{Port: 7654, Theme: "dracula"}  // answers; ledger is stale
-	led.Projects["/down"] = entry{Port: 7655, Theme: "gruvbox"}  // silent; ledger wins
+	led.Projects["/live"] = entry{Port: 7654, Theme: "dracula"}  // recorded dracula, reports tokyonight
+	led.Projects["/down"] = entry{Port: 7655, Theme: "gruvbox"}  // silent: only the ledger speaks
 	led.Projects["/blank"] = entry{Port: 7656}                   // silent and themeless
 	led.Projects["/junk"] = entry{Port: 7657, Theme: "monokai"}  // silent, unknown theme
-	led.Projects["/self"] = entry{Port: 7658, Theme: "kanagawa"} // excluded: it is us
+	led.Projects["/self"] = entry{Port: 7658, Theme: "kanagawa"} // us: excluded from the ledger side
 
 	probe := func(port int) string {
 		if port == 7654 {
@@ -161,20 +163,100 @@ func TestUsedThemes(t *testing.T) {
 	}
 
 	got := usedThemes(led, "/self", probe)
-	want := map[string]struct{}{"tokyonight": {}, "gruvbox": {}}
+	want := []string{"dracula", "tokyonight", "gruvbox"}
 	if len(got) != len(want) {
-		t.Fatalf("usedThemes = %v, want %v", got, want)
+		t.Fatalf("usedThemes = %v, want exactly %v", got, want)
 	}
-	for theme := range want {
+	for _, theme := range want {
 		if _, ok := got[theme]; !ok {
 			t.Fatalf("usedThemes = %v, missing %q", got, theme)
 		}
 	}
 	if _, ok := got["kanagawa"]; ok {
-		t.Fatal("usedThemes counted the asking project's own theme")
+		t.Fatal("usedThemes counted the asking project's own recorded theme")
 	}
-	if _, ok := got["dracula"]; ok {
-		t.Fatal("usedThemes preferred a stale ledger theme over the live answer")
+	if _, ok := got["monokai"]; ok {
+		t.Fatal("usedThemes counted a theme outside the roster")
+	}
+}
+
+// TestPickThemeBackToBackRuns reproduces the live defect: three existing
+// projects registered one after another, every instance still running a
+// binary that ignores ICARUS_UI_THEME and therefore reporting the same
+// default. Counting only the live answers made each run see a single theme
+// taken and hand out the identical "first unused" one, so all three ended up
+// on gruvbox; the recorded assignments were ignored because the rows were
+// reachable. Each run must instead see its predecessors' recorded themes.
+func TestPickThemeBackToBackRuns(t *testing.T) {
+	tests := []struct {
+		name  string
+		probe func(port int) string
+		want  []string
+	}{
+		{
+			name:  "every instance reports the same stale default",
+			probe: func(int) string { return "tokyonight-storm" },
+			want:  []string{"gruvbox", "dracula", "catppuccin-mocha"},
+		},
+		{
+			name:  "no instance is listening at all",
+			probe: func(int) string { return "" },
+			want:  []string{"tokyonight", "gruvbox", "dracula"},
+		},
+		{
+			name: "one instance already honours its assignment",
+			probe: func(port int) string {
+				if port == 7654 {
+					return "nord"
+				}
+				return "tokyonight"
+			},
+			want: []string{"gruvbox", "dracula", "catppuccin-mocha"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			led := newTestLedger(map[int]string{7654: "/a", 7655: "/b", 7656: "/c"})
+			roots := sortedRoots(led)
+
+			var got []string
+			for _, root := range roots {
+				theme, _ := pickThemeWith(led, root, "", tc.probe)
+				led.setTheme(root, theme) // what bootstrap does after the pick
+				got = append(got, theme)
+			}
+
+			if len(got) != len(tc.want) {
+				t.Fatalf("picked %v, want %v", got, tc.want)
+			}
+			seen := map[string]bool{}
+			for i, theme := range got {
+				if theme != tc.want[i] {
+					t.Fatalf("picked %v, want %v", got, tc.want)
+				}
+				if seen[theme] {
+					t.Fatalf("%q assigned twice: %v", theme, got)
+				}
+				seen[theme] = true
+			}
+
+			// A fourth run over the same projects must be a no-op: each keeps
+			// the palette its row already records.
+			for i, root := range roots {
+				theme, why := pickThemeWith(led, root, "", tc.probe)
+				if theme != got[i] {
+					t.Fatalf("re-run of %s picked %q, want its recorded %q", root, theme, got[i])
+				}
+				if why != "recorded in the ledger" {
+					t.Fatalf("re-run of %s picked via %q, want the ledger", root, why)
+				}
+			}
+
+			// --theme still overrides a recorded assignment.
+			if theme, why := pickThemeWith(led, roots[0], "nord", tc.probe); theme != "nord" || why != "--theme" {
+				t.Fatalf("pin = (%q, %q), want (nord, --theme)", theme, why)
+			}
+		})
 	}
 }
 
