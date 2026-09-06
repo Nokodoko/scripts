@@ -88,11 +88,18 @@ through on error.
 Every instance gets its own palette, so a browser tab identifies the project. Roster order:
 `tokyonight, gruvbox, dracula, catppuccin-mocha, nord, rose-pine, kanagawa, solarized-dark`.
 
-- Each registered instance is probed concurrently (`GET /config` → `ui.theme`, 1s ceiling) for the
-  theme it is actually wearing; variants fold onto their roster entry (`tokyonight-storm` →
-  `tokyonight`). An instance that does not answer falls back to the theme in its ledger row.
-- The first roster theme nobody is wearing wins; once all eight are taken the pick round-robins by
-  ledger order. A project that already has a recorded theme keeps it (re-runs are idempotent).
+- A theme counts as taken if it is in the **union** of (a) the `theme` recorded in any other ledger
+  row and (b) what any listening instance reports right now (`GET /config` → `ui.theme`, probed
+  concurrently, 1s ceiling). Variants fold onto their roster entry (`tokyonight-storm` →
+  `tokyonight`); names outside the roster are ignored.
+  The union is load-bearing. A recorded row is an *assignment*; a live answer is what is *on
+  screen*, and the two disagree for every instance still running a binary that does not read
+  `ICARUS_UI_THEME`. Counting only the live answers made all such instances report the same
+  default, so registering three projects back-to-back handed all three the same "first unused"
+  theme and silently discarded what the previous runs had just recorded.
+- The first roster theme nobody has claimed wins; once all eight are taken the pick round-robins by
+  ledger order. A project whose ledger row already has a theme keeps it — re-runs are idempotent —
+  unless `--theme` is passed; its own row is excluded from (a) for exactly that reason.
 - The choice is recorded in the ledger (`"theme"`, additive — older ledgers without it still load)
   and written into the per-instance drop-in as `Environment=ICARUS_UI_THEME=<name>`, which icarus
   honours over `[ui].theme`. The **template** unit is untouched.
