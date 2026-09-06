@@ -245,7 +245,7 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 		// Nothing to say: this project already held this port, so its rules
 		// were installed when it was first registered.
 	default:
-		applyVimium(ops, port, &vimiumPrinter{ops: ops})
+		applyVimium(ops, port, newVimiumCDP(ops), &vimiumPrinter{ops: ops})
 	}
 
 	fmt.Fprintf(out, "icky: %s → http://localhost:%d/ (icarus-serve@%d.service)\n", root, port, port)
