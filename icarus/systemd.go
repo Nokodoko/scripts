@@ -105,6 +105,33 @@ func (f *fileOps) write(path, content string) error {
 	return nil
 }
 
+// mkdirAll creates dir (and parents); in dry-run it narrates only when the
+// directory is actually missing, so an existing tree stays silent.
+func (f *fileOps) mkdirAll(dir string) error {
+	if f.dryRun {
+		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(f.out, "[dry-run] would run: mkdir -p %s\n", dir)
+		}
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	return nil
+}
+
+func (f *fileOps) symlink(target, link string) error {
+	if f.dryRun {
+		fmt.Fprintf(f.out, "[dry-run] would run: ln -s %s %s\n", target, link)
+		return nil
+	}
+	if err := os.Symlink(target, link); err != nil {
+		return fmt.Errorf("symlink %s -> %s: %w", link, target, err)
+	}
+	fmt.Fprintf(f.out, "icky: symlinked %s -> %s\n", link, target)
+	return nil
+}
+
 func (f *fileOps) rename(from, to string) error {
 	if f.dryRun {
 		fmt.Fprintf(f.out, "[dry-run] would rename %s -> %s\n", from, to)

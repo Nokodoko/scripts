@@ -22,9 +22,11 @@ type options struct {
 	dir           string
 	port          int
 	bind          string
+	metaRoot      string
 	dryRun        bool
 	force         bool
 	noEnable      bool
+	noSymlink     bool
 	list          bool
 	genBindDropIn bool
 }
@@ -68,6 +70,9 @@ EXAMPLES
   icky --port 7700                     # pin an explicit port for this project
   icky --dir ~/Programs/ai/other       # act on another project without cd
   icky --list                          # print the port ledger
+  icky --no-symlink                    # skip the <meta-root>/Projects/ symlink side-effect
+  icky --meta-root ~/Programs/ai/icarus
+                                        # pin the repo whose Projects/ receives the symlink
   icky --bind 0.0.0.0                  # render the template's --addr as 0.0.0.0:%i (new instances)
   icky --bind 10.0.0.4 --gen-bind-dropin
                                         # write a template-level drop-in binding EVERY existing
@@ -79,6 +84,7 @@ FILES
   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@<PORT>.service.d/override.conf
   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service.d/wg-bind.conf
                                         # written only by --gen-bind-dropin; applies to every %i
+  <meta-root>/Projects/<name>            # symlink to this project root (--no-symlink to skip)
 `)
 	}
 }
@@ -92,6 +98,8 @@ func run(args []string) error {
 	flags.BoolVar(&o.force, "force", false, "overwrite differing unit files, allow remap, allow $HOME as root")
 	flags.BoolVar(&o.noEnable, "no-enable", false, "write files and ledger only; skip systemctl and HTTP checks")
 	flags.BoolVar(&o.list, "list", false, "print the port ledger and exit")
+	flags.StringVar(&o.metaRoot, "meta-root", "", "icarus repo whose Projects/ receives the symlink (default: ledger row named \"icarus\", else the port-7654 row)")
+	flags.BoolVar(&o.noSymlink, "no-symlink", false, "skip the <meta-root>/Projects/<name> symlink side-effect")
 	flags.StringVar(&o.bind, "bind", "", "bind address for the unit template's --addr (default: 127.0.0.1); must be an IP literal")
 	flags.BoolVar(&o.genBindDropIn, "gen-bind-dropin", false, "write a TEMPLATE-level drop-in pinning --addr <bind>:%i for every existing instance, then print the restart commands; requires --bind")
 	flags.Usage = usage(flags)
@@ -221,6 +229,12 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 		return err
 	}
 
+	if o.noSymlink {
+		fmt.Fprintln(out, "icky: --no-symlink: skipping the Projects/ symlink")
+	} else if err := symlinkProject(ops, led, root, port, o); err != nil {
+		return err
+	}
+
 	fmt.Fprintf(out, "icky: %s → http://localhost:%d/ (icarus-serve@%d.service)\n", root, port, port)
 	return nil
 }
@@ -240,16 +254,9 @@ func listLedger(out io.Writer, p paths) error {
 		led.importDropIns(dropins, os.Stderr)
 		fmt.Fprintf(out, "icky: ledger %s missing; showing drop-in imports from %s (not persisted)\n", p.ledger, p.unitDir)
 	}
-	roots := make([]string, 0, len(led.Projects))
-	for root := range led.Projects {
-		roots = append(roots, root)
-	}
-	sort.Slice(roots, func(i, j int) bool {
-		return led.Projects[roots[i]].Port < led.Projects[roots[j]].Port
-	})
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "PORT\tPROJECT\tASSIGNED_AT\tSOURCE\tLISTENING\tUNIT")
-	for _, root := range roots {
+	for _, root := range sortedRoots(led) {
 		e := led.Projects[root]
 		unit := fmt.Sprintf("icarus-serve@%d.service", e.Port)
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",

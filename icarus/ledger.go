@@ -241,6 +241,23 @@ func listeningCell(port int) string {
 	return strconv.FormatBool(lst)
 }
 
+// sortedRoots returns the ledger's project roots in ledger order — by port
+// ascending, ties broken by root — the canonical iteration order every
+// consumer (--list, the Projects/ view, the theme round-robin) shares.
+func sortedRoots(l *ledger) []string {
+	roots := make([]string, 0, len(l.Projects))
+	for root := range l.Projects {
+		roots = append(roots, root)
+	}
+	sort.Slice(roots, func(i, j int) bool {
+		if l.Projects[roots[i]].Port != l.Projects[roots[j]].Port {
+			return l.Projects[roots[i]].Port < l.Projects[roots[j]].Port
+		}
+		return roots[i] < roots[j]
+	})
+	return roots
+}
+
 func sortedPorts(m map[int]dropIn) []int {
 	ports := make([]int, 0, len(m))
 	for p := range m {
