@@ -499,7 +499,12 @@ func writeDropIn(ops *fileOps, unitDir string, port int, root, home, theme strin
 		fmt.Fprintf(ops.out, "icky: drop-in %s unchanged\n", target)
 		return nil
 	case hasCur && cur == root:
-		if _, was, own := ickyDropInShape(targetData, home); own {
+		// The file selects root but is not byte-equal to want. Rewrite it only
+		// to change the theme, and only when it is icky's own shape: a drop-in
+		// that merely SPELLS the root differently (a %h or quoted form) is left
+		// alone, as it always was, rather than being silently normalized under
+		// cover of a theme update.
+		if _, was, own := ickyDropInShape(targetData, home); own && was != theme {
 			fmt.Fprintf(ops.out, "icky: drop-in %s: ICARUS_UI_THEME %s -> %s\n", target, orNone(was), orNone(theme))
 			return ops.write(target, want)
 		}

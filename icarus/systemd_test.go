@@ -152,6 +152,22 @@ func TestWriteDropInTheme(t *testing.T) {
 		t.Fatalf("output %q does not narrate the theme change", buf.String())
 	}
 
+	// A drop-in spelling the same root differently but already carrying the
+	// wanted theme must be left exactly as written: the theme is the only
+	// reason this branch may rewrite anything.
+	quoted := "[Service]\nWorkingDirectory=\"" + root + "\"\n" + themeEnvPrefix + "kanagawa\n"
+	if err := os.WriteFile(target, []byte(quoted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := writeDropIn(ops, unitDir, 7700, root, home, "kanagawa", false); err != nil {
+		t.Fatalf("writeDropIn (same theme, different syntax): %v", err)
+	}
+	assertFile(t, target, quoted)
+	if !strings.Contains(buf.String(), "keeping as-is") {
+		t.Fatalf("output %q does not keep the differently-spelled drop-in as-is", buf.String())
+	}
+
 	handEdited := "[Service]\nWorkingDirectory=" + root + "\nNice=-5\n"
 	if err := os.WriteFile(target, []byte(handEdited), 0o644); err != nil {
 		t.Fatal(err)
