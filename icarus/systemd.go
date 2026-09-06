@@ -124,15 +124,30 @@ func ickyDropInShape(data []byte, home string) (root, theme string, ok bool) {
 	return root, theme, seenRoot
 }
 
+// dropInTheme extracts the last ICARUS_UI_THEME value from a unit fragment,
+// whatever else the fragment contains. Unlike ickyDropInShape it makes no
+// judgement about ownership: it answers "what theme is this instance
+// actually set to", which stays true for a drop-in the user extended.
+func dropInTheme(data []byte) string {
+	theme := ""
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), themeEnvPrefix); ok {
+			theme = strings.TrimSpace(v)
+		}
+	}
+	return theme
+}
+
 // currentDropInTheme returns the ICARUS_UI_THEME an instance's drop-in
-// already carries, so --no-theme can leave an existing assignment untouched.
-func currentDropInTheme(unitDir string, port int, home string) string {
+// already carries, so --no-theme can leave an existing assignment untouched
+// and report it truthfully.
+func currentDropInTheme(unitDir string, port int) string {
 	data, err := os.ReadFile(filepath.Join(unitDir, fmt.Sprintf("icarus-serve@%d.service.d", port), dropInName))
 	if err != nil {
 		return ""
 	}
-	_, theme, _ := ickyDropInShape(data, home)
-	return theme
+	return dropInTheme(data)
 }
 
 // fileOps performs (or, in dry-run mode, narrates) filesystem writes and

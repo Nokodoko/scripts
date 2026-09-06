@@ -243,7 +243,7 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 
 	theme := ""
 	if o.noTheme {
-		theme = currentDropInTheme(p.unitDir, port, p.home)
+		theme = currentDropInTheme(p.unitDir, port)
 		fmt.Fprintf(out, "icky: --no-theme: leaving the theme as %s\n", orNone(theme))
 	} else {
 		var why string

@@ -124,6 +124,30 @@ func TestIckyDropInShape(t *testing.T) {
 	}
 }
 
+// TestDropInTheme covers what --no-theme reports: the theme an instance is
+// actually set to, including in a drop-in the user extended by hand (which
+// ickyDropInShape deliberately rejects as "not icky's shape").
+func TestDropInTheme(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"icky's shape", "[Service]\nWorkingDirectory=/p\n" + themeEnvPrefix + "nord\n", "nord"},
+		{"hand-extended still reports its theme", "[Service]\nWorkingDirectory=/p\n" + themeEnvPrefix + "nord\nNice=-5\n", "nord"},
+		{"last line wins", "[Service]\n" + themeEnvPrefix + "nord\n" + themeEnvPrefix + "dracula\n", "dracula"},
+		{"no theme", "[Service]\nWorkingDirectory=/p\n", ""},
+		{"other Environment ignored", "[Service]\nEnvironment=FOO=1\n", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dropInTheme([]byte(tc.content)); got != tc.want {
+				t.Fatalf("dropInTheme = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestWriteDropInTheme walks the drop-in through a theme assignment: written
 // on a fresh instance, refreshed in place when the theme changes, and left
 // alone when the user has extended the file by hand.
