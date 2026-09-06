@@ -288,8 +288,10 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 	case o.noVimium:
 		fmt.Fprintln(out, "icky: --no-vimium: skipping the Vimium-C exclusion rules")
 	case !alloc.New:
-		// Nothing to say: this project already held this port, so its rules
-		// were installed when it was first registered.
+		// The rules went in when this project was first registered. Say so
+		// rather than staying silent: a run that mentions Vimium-C nowhere is
+		// indistinguishable from one where the feature does not exist.
+		fmt.Fprintf(out, "icky: Vimium-C: port %d is already registered; its exclusion rules were installed at first registration\n", port)
 	default:
 		applyVimium(ops, port, newVimiumCDP(ops), &vimiumPrinter{ops: ops})
 	}

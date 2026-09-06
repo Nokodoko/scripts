@@ -65,7 +65,7 @@ A new instance needs Vimium-C disabled on both loopback spellings of its port, o
 keybind fights the extension. `icky` installs two rules with empty `passKeys` (fully disabled):
 `:http://localhost:<PORT>/` and `:http://127.0.0.1:<PORT>/` (the leading `:` is Vimium-C's literal
 URL-prefix match, not a regex). **Only on a NEW allocation** — re-running `icky` in an
-already-registered project says nothing.
+already-registered project touches nothing and says so in one line.
 
 Both rules and the options page (`chrome-extension://hfjbmagddngcpeloejdejnfgbamkjaeg/pages/options.html`)
 are always printed, so the rules can be pasted by hand whatever happens. Two mechanisms are then
