@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,29 @@ func TestApplyVimiumPrintsRules(t *testing.T) {
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output %q does not contain %q", out, want)
+		}
+	}
+}
+
+// TestVimiumPrinterArbitraryRuleCount proves the printer survives a rule
+// slice that is not exactly the two vimiumRules returns: the applier seam is
+// published, and a side-effect that cannot fail the init must not be able to
+// panic inside it either.
+func TestVimiumPrinterArbitraryRuleCount(t *testing.T) {
+	for _, rules := range [][]vimiumRule{
+		nil,
+		{{Pattern: ":http://localhost:7658/"}},
+		vimiumRules(7658),
+		append(vimiumRules(7658), vimiumRule{Pattern: ":http://[::1]:7658/"}),
+	} {
+		var buf bytes.Buffer
+		ops := &fileOps{out: &buf, dryRun: true}
+		got, err := (&vimiumPrinter{ops: ops}).Apply(rules, 7658)
+		if err != nil {
+			t.Fatalf("Apply(%d rules): %v", len(rules), err)
+		}
+		if !strings.Contains(got, fmt.Sprintf("%d rule(s)", len(rules))) {
+			t.Fatalf("outcome %q does not report %d rules", got, len(rules))
 		}
 	}
 }

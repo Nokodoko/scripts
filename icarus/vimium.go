@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os/exec"
+	"strings"
 )
 
 const (
@@ -73,13 +74,24 @@ type vimiumPrinter struct{ ops *fileOps }
 func (p *vimiumPrinter) Name() string { return "print+notify" }
 
 func (p *vimiumPrinter) Apply(rules []vimiumRule, port int) (string, error) {
-	body := fmt.Sprintf("Add exclusion rules for port %d:\n%s\n%s\n\n%s",
-		port, rules[0].Pattern, rules[1].Pattern, vimiumOptionsURL)
-	notified := notify(p.ops, fmt.Sprintf("icky: Vimium-C rules for port %d", port), body)
-	if notified {
-		return "paste the two rules above into the options page (notified)", nil
+	// vimiumApplier is a published seam taking an arbitrary rule slice, so
+	// range it rather than indexing: a side-effect that cannot fail the init
+	// must not be able to panic inside it either.
+	var b strings.Builder
+	fmt.Fprintf(&b, "Add exclusion rules for port %d:\n", port)
+	for _, r := range rules {
+		b.WriteString(r.Pattern)
+		b.WriteString("\n")
 	}
-	return "paste the two rules above into the options page", nil
+	b.WriteString("\n")
+	b.WriteString(vimiumOptionsURL)
+
+	notified := notify(p.ops, fmt.Sprintf("icky: Vimium-C rules for port %d", port), b.String())
+	what := fmt.Sprintf("paste the %d rule(s) above into the options page", len(rules))
+	if notified {
+		return what + " (notified)", nil
+	}
+	return what, nil
 }
 
 // notify raises a dunst notification with the icarus icon, reporting whether
