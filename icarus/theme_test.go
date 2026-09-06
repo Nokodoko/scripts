@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +100,81 @@ func TestPickThemePinAndRecorded(t *testing.T) {
 	}
 	if got, why := pickTheme(led, "/p", ""); got != "nord" || why != "recorded in the ledger" {
 		t.Fatalf("pickTheme for a recorded project = (%q, %q), want (nord, recorded in the ledger)", got, why)
+	}
+}
+
+// TestProbeThemeAt covers the live read and every way it can degrade to ""
+// (which sends the caller to the ledger fallback).
+func TestProbeThemeAt(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"reports its theme", 200, `{"ui":{"theme":"tokyonight-storm"}}`, "tokyonight-storm"},
+		{"config with other keys", 200, `{"cwd":"/p","ui":{"theme":"nord"},"version":"x"}`, "nord"},
+		{"no ui block", 200, `{"cwd":"/p"}`, ""},
+		{"empty theme", 200, `{"ui":{"theme":""}}`, ""},
+		{"non-200", 500, `{"ui":{"theme":"nord"}}`, ""},
+		{"unparseable", 200, `not json`, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/config" {
+					http.NotFound(w, r)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			if got := probeThemeAt(srv.URL); got != tc.want {
+				t.Fatalf("probeThemeAt = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	t.Run("unreachable", func(t *testing.T) {
+		if got := probeThemeAt("http://127.0.0.1:1"); got != "" {
+			t.Fatalf("probeThemeAt on a dead port = %q, want empty", got)
+		}
+	})
+}
+
+// TestUsedThemes covers the sweep the pick depends on: a live answer wins, an
+// instance that will not answer falls back to its ledger row, variants fold,
+// and the project doing the asking is excluded from its own survey.
+func TestUsedThemes(t *testing.T) {
+	led := newLedger()
+	led.Projects["/live"] = entry{Port: 7654, Theme: "dracula"}  // answers; ledger is stale
+	led.Projects["/down"] = entry{Port: 7655, Theme: "gruvbox"}  // silent; ledger wins
+	led.Projects["/blank"] = entry{Port: 7656}                   // silent and themeless
+	led.Projects["/junk"] = entry{Port: 7657, Theme: "monokai"}  // silent, unknown theme
+	led.Projects["/self"] = entry{Port: 7658, Theme: "kanagawa"} // excluded: it is us
+
+	probe := func(port int) string {
+		if port == 7654 {
+			return "tokyonight-storm" // live, and a variant: must fold
+		}
+		return ""
+	}
+
+	got := usedThemes(led, "/self", probe)
+	want := map[string]struct{}{"tokyonight": {}, "gruvbox": {}}
+	if len(got) != len(want) {
+		t.Fatalf("usedThemes = %v, want %v", got, want)
+	}
+	for theme := range want {
+		if _, ok := got[theme]; !ok {
+			t.Fatalf("usedThemes = %v, missing %q", got, theme)
+		}
+	}
+	if _, ok := got["kanagawa"]; ok {
+		t.Fatal("usedThemes counted the asking project's own theme")
+	}
+	if _, ok := got["dracula"]; ok {
+		t.Fatal("usedThemes preferred a stale ledger theme over the live answer")
 	}
 }
 

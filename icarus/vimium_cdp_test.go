@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -144,6 +145,137 @@ func TestFindVimiumWorker(t *testing.T) {
 	if _, err := findVimiumWorker(addr, time.Second); err == nil {
 		t.Fatal("findVimiumWorker accepted a list with no Vimium-C worker")
 	}
+}
+
+// TestVimiumCDPApply drives the whole mechanism against a real socket: the
+// /json/list discovery, the RFC 6455 handshake, the Runtime.evaluate
+// round-trip, and the rule that chrome.runtime.reload() is sent only when the
+// evaluate actually added something.
+func TestVimiumCDPApply(t *testing.T) {
+	tests := []struct {
+		name       string
+		value      string
+		wantOut    string
+		wantReload bool
+	}{
+		{"adds both rules and reloads", `{"added":2,"total":11}`, "added 2 rule(s)", true},
+		{"already present, no reload", `{"added":0,"total":9}`, "already present (9 rules)", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, seen, done := cdpStubServer(t, tc.value)
+			defer srv.Close()
+
+			c := &vimiumCDP{ops: &fileOps{out: &bytes.Buffer{}}, addr: strings.TrimPrefix(srv.URL, "http://")}
+			outcome, err := c.Apply(vimiumRules(7658), 7658)
+			if err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			if !strings.Contains(outcome, tc.wantOut) {
+				t.Fatalf("outcome %q does not contain %q", outcome, tc.wantOut)
+			}
+
+			<-done // Apply's deferred Close ends the server's read loop
+			close(seen)
+			var reqs []cdpRequest
+			for r := range seen {
+				reqs = append(reqs, r)
+			}
+			if len(reqs) == 0 {
+				t.Fatal("the server saw no command at all")
+			}
+			if !strings.Contains(reqs[0].Params.Expression, ":http://localhost:7658/") {
+				t.Fatalf("first command did not carry the rules: %q", reqs[0].Params.Expression)
+			}
+			if !reqs[0].Params.AwaitPromise || !reqs[0].Params.ReturnByValue {
+				t.Fatal("the evaluate did not ask to await the promise and return by value")
+			}
+
+			reloaded := false
+			for _, r := range reqs[1:] {
+				if strings.Contains(r.Params.Expression, "chrome.runtime.reload()") {
+					reloaded = true
+				}
+			}
+			if reloaded != tc.wantReload {
+				t.Fatalf("chrome.runtime.reload() sent = %v, want %v", reloaded, tc.wantReload)
+			}
+		})
+	}
+}
+
+// cdpStubServer serves /json/list with a Vimium-C worker target and upgrades
+// every other path to a WebSocket that answers each Runtime.evaluate with
+// value. Commands it receives go to the returned channel; done closes when
+// the client hangs up.
+func cdpStubServer(t *testing.T, value string) (*httptest.Server, chan cdpRequest, chan struct{}) {
+	t.Helper()
+	seen := make(chan cdpRequest, 8)
+	done := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/json/list" {
+			_ = json.NewEncoder(w).Encode([]cdpTarget{{
+				Type:                 "service_worker",
+				URL:                  "chrome-extension://" + vimiumExtensionID + "/background/worker.js",
+				WebSocketDebuggerURL: "ws://" + r.Host + "/devtools/worker",
+			}})
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("httptest response is not hijackable")
+			return
+		}
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		defer close(done)
+
+		if _, err := conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+			"Connection: Upgrade\r\nSec-WebSocket-Accept: " +
+			wsAccept(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")); err != nil {
+			return
+		}
+		for {
+			opcode, payload, err := decodeFrame(brw.Reader)
+			if err != nil || opcode == wsOpClose {
+				return
+			}
+			if opcode != wsOpText {
+				continue
+			}
+			var req cdpRequest
+			if err := json.Unmarshal(payload, &req); err != nil {
+				t.Errorf("server could not decode the command: %v", err)
+				return
+			}
+			seen <- req
+			if strings.Contains(req.Params.Expression, "chrome.runtime.reload()") {
+				continue // fire-and-forget: the real worker never replies
+			}
+			reply := fmt.Sprintf(`{"id":%d,"result":{"result":{"type":"object","value":%s}}}`, req.ID, value)
+			if _, err := conn.Write(serverFrame([]byte(reply))); err != nil {
+				return
+			}
+		}
+	}))
+	return srv, seen, done
+}
+
+// serverFrame builds an UNMASKED text frame: server-to-client frames must not
+// be masked, so encodeFrame (which always masks) cannot be reused here.
+func serverFrame(payload []byte) []byte {
+	frame := []byte{0x80 | wsOpText}
+	if n := len(payload); n < 126 {
+		frame = append(frame, byte(n))
+	} else {
+		frame = append(frame, 126, byte(n>>8), byte(n))
+	}
+	return append(frame, payload...)
 }
 
 // TestVimiumCDPUnreachable proves an absent DevTools endpoint is an error

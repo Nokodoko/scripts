@@ -50,12 +50,17 @@ func canonicalTheme(name string) string {
 	return ""
 }
 
-// probeTheme asks a listening instance which theme it is wearing
-// (GET /config -> ui.theme). Any failure — not listening, slow, unparseable —
-// returns "" so the caller falls back to the ledger.
+// probeTheme asks the instance on a loopback port which theme it is wearing.
 func probeTheme(port int) string {
+	return probeThemeAt(fmt.Sprintf("http://127.0.0.1:%d", port))
+}
+
+// probeThemeAt reads ui.theme from an instance's GET /config. Any failure —
+// not listening, slow, non-200, unparseable — returns "" so the caller falls
+// back to the ledger.
+func probeThemeAt(base string) string {
 	client := &http.Client{Timeout: themeProbeTimeout}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/config", port))
+	resp, err := client.Get(base + "/config")
 	if err != nil {
 		return ""
 	}
@@ -77,8 +82,9 @@ func probeTheme(port int) string {
 // usedThemes reports the canonical theme every OTHER registered instance is
 // wearing: what it answers live when it is up, else what its ledger row
 // recorded. Rows are probed concurrently — one slow instance must not stack
-// its timeout onto the next.
-func usedThemes(led *ledger, self string) map[string]struct{} {
+// its timeout onto the next. probe is injected so the fallback can be tested
+// without a listening instance.
+func usedThemes(led *ledger, self string, probe func(port int) string) map[string]struct{} {
 	roots := sortedRoots(led)
 	found := make(chan string, len(roots))
 	var wg sync.WaitGroup
@@ -89,7 +95,7 @@ func usedThemes(led *ledger, self string) map[string]struct{} {
 		wg.Add(1)
 		go func(e entry) {
 			defer wg.Done()
-			if live := canonicalTheme(probeTheme(e.Port)); live != "" {
+			if live := canonicalTheme(probe(e.Port)); live != "" {
 				found <- live
 				return
 			}
@@ -130,7 +136,7 @@ func pickTheme(led *ledger, root, pin string) (theme, reason string) {
 	if e, ok := led.Projects[root]; ok && e.Theme != "" {
 		return e.Theme, "recorded in the ledger"
 	}
-	return chooseTheme(usedThemes(led, root), ledgerIndex(led, root))
+	return chooseTheme(usedThemes(led, root, probeTheme), ledgerIndex(led, root))
 }
 
 // ledgerIndex is root's position in ledger order, or the row count when it is
