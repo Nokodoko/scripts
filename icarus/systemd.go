@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -19,31 +20,55 @@ import (
 )
 
 const (
-	icarusBin     = "/usr/local/bin/icarus"
-	templateName  = "icarus-serve@.service"
-	dropInName    = "override.conf"
-	legacyDropIn  = "overide.conf"
-	systemUnit    = "icarus-serve.service"
-	httpProbeWait = 5 * time.Second
+	icarusBin         = "/usr/local/bin/icarus"
+	templateName      = "icarus-serve@.service"
+	dropInName        = "override.conf"
+	legacyDropIn      = "overide.conf"
+	systemUnit        = "icarus-serve.service"
+	httpProbeWait     = 5 * time.Second
+	defaultBind       = "127.0.0.1"
+	templateDropInDir = "icarus-serve@.service.d"
+	bindDropInName    = "wg-bind.conf"
 )
 
-// templateUnit deviates from the spec deliberately: Restart=always (the
-// Ctrl-K Shift-R restart tail relies on restart after a clean exit),
+// renderTemplateUnit deviates from the spec deliberately: Restart=always
+// (the Ctrl-K Shift-R restart tail relies on restart after a clean exit),
 // RestartSec=3, and an optional user-readable EnvironmentFile because the
 // user manager cannot read root-only /etc/icarus/serve.env.
-const templateUnit = `[Unit]
-Description=icarus serve on port %i
+//
+// bind is the literal address icarus serve binds to; callers must validate
+// it (validateBindAddr) before rendering. The default, "127.0.0.1", renders
+// byte-identical to icky's original hardcoded template.
+func renderTemplateUnit(bind string) string {
+	return fmt.Sprintf(`[Unit]
+Description=icarus serve on port %%i
 After=graphical-session.target
 
 [Service]
-ExecStart=/usr/local/bin/icarus serve --addr 127.0.0.1:%i
-EnvironmentFile=-%h/.config/icarus/serve.env
+ExecStart=/usr/local/bin/icarus serve --addr %s:%%i
+EnvironmentFile=-%%h/.config/icarus/serve.env
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=default.target
-`
+`, bind)
+}
+
+// validateBindAddr reports an error unless addr is an IP literal.
+func validateBindAddr(addr string) error {
+	if net.ParseIP(addr) == nil {
+		return fmt.Errorf("%q is not an IP literal", addr)
+	}
+	return nil
+}
+
+// bindDropInContent renders the [Service] fragment that resets ExecStart=
+// and re-issues it with the given bind address, for the TEMPLATE-level drop-in
+// (icarus-serve@.service.d/, applies to every %i instance).
+func bindDropInContent(bind string) string {
+	return fmt.Sprintf("[Service]\nExecStart=\nExecStart=%s serve --addr %s:%%i\n", icarusBin, bind)
+}
 
 var dropInDirRE = regexp.MustCompile(`^icarus-serve@(\d+)\.service\.d$`)
 
@@ -54,8 +79,75 @@ type dropIn struct {
 	File string // the .conf that supplied it
 }
 
-func dropInContent(root string) string {
-	return "[Service]\nWorkingDirectory=" + root + "\n"
+// themeEnvPrefix is the per-instance theme override icarus reads at config
+// resolution; it wins over [ui].theme for this one serve process
+// (DECIDE-T5-PERINSTANCE).
+const themeEnvPrefix = "Environment=ICARUS_UI_THEME="
+
+// dropInContent renders the per-instance drop-in. An empty theme omits the
+// Environment= line entirely, leaving the drop-in byte-identical to what icky
+// wrote before themes existed.
+func dropInContent(root, theme string) string {
+	s := "[Service]\nWorkingDirectory=" + root + "\n"
+	if theme != "" {
+		s += themeEnvPrefix + theme + "\n"
+	}
+	return s
+}
+
+// ickyDropInShape reports whether data is a drop-in of exactly the shape icky
+// writes — a [Service] section with one WorkingDirectory= and at most one
+// ICARUS_UI_THEME — and returns those two values. A drop-in the user extended
+// by hand returns ok=false, so icky leaves it alone instead of rewriting it.
+func ickyDropInShape(data []byte, home string) (root, theme string, ok bool) {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	seenRoot := false
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "" || line == "[Service]":
+		case strings.HasPrefix(line, "WorkingDirectory="):
+			if seenRoot {
+				return "", "", false
+			}
+			root = normalizeWorkingDirectory(strings.TrimPrefix(line, "WorkingDirectory="), home)
+			seenRoot = true
+		case strings.HasPrefix(line, themeEnvPrefix):
+			if theme != "" {
+				return "", "", false
+			}
+			theme = strings.TrimSpace(strings.TrimPrefix(line, themeEnvPrefix))
+		default:
+			return "", "", false
+		}
+	}
+	return root, theme, seenRoot
+}
+
+// dropInTheme extracts the last ICARUS_UI_THEME value from a unit fragment,
+// whatever else the fragment contains. Unlike ickyDropInShape it makes no
+// judgement about ownership: it answers "what theme is this instance
+// actually set to", which stays true for a drop-in the user extended.
+func dropInTheme(data []byte) string {
+	theme := ""
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), themeEnvPrefix); ok {
+			theme = strings.TrimSpace(v)
+		}
+	}
+	return theme
+}
+
+// currentDropInTheme returns the ICARUS_UI_THEME an instance's drop-in
+// already carries, so --no-theme can leave an existing assignment untouched
+// and report it truthfully.
+func currentDropInTheme(unitDir string, port int) string {
+	data, err := os.ReadFile(filepath.Join(unitDir, fmt.Sprintf("icarus-serve@%d.service.d", port), dropInName))
+	if err != nil {
+		return ""
+	}
+	return dropInTheme(data)
 }
 
 // fileOps performs (or, in dry-run mode, narrates) filesystem writes and
@@ -77,6 +169,33 @@ func (f *fileOps) write(path, content string) error {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	fmt.Fprintf(f.out, "icky: wrote %s\n", path)
+	return nil
+}
+
+// mkdirAll creates dir (and parents); in dry-run it narrates only when the
+// directory is actually missing, so an existing tree stays silent.
+func (f *fileOps) mkdirAll(dir string) error {
+	if f.dryRun {
+		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(f.out, "[dry-run] would run: mkdir -p %s\n", dir)
+		}
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	return nil
+}
+
+func (f *fileOps) symlink(target, link string) error {
+	if f.dryRun {
+		fmt.Fprintf(f.out, "[dry-run] would run: ln -s %s %s\n", target, link)
+		return nil
+	}
+	if err := os.Symlink(target, link); err != nil {
+		return fmt.Errorf("symlink %s -> %s: %w", link, target, err)
+	}
+	fmt.Fprintf(f.out, "icky: symlinked %s -> %s\n", link, target)
 	return nil
 }
 
@@ -130,6 +249,14 @@ func (f *fileOps) saveLedger(path string, led *ledger) error {
 	}
 	fmt.Fprintf(f.out, "icky: wrote ledger %s\n", path)
 	return nil
+}
+
+// orNone renders an empty theme as "(none)" in narration.
+func orNone(s string) string {
+	if s == "" {
+		return "(none)"
+	}
+	return s
 }
 
 func indent(s string) string {
@@ -242,33 +369,116 @@ func normalizeWorkingDirectory(raw, home string) string {
 	return v
 }
 
-// writeTemplate creates the template unit; an existing, differing template
-// is kept (with a warning) unless force is set.
-func writeTemplate(ops *fileOps, unitDir string, force bool) error {
+// writeTemplate creates the template unit rendered for bind; an existing,
+// differing template is kept (with a warning) unless force is set.
+func writeTemplate(ops *fileOps, unitDir, bind string, force bool) error {
 	path := filepath.Join(unitDir, templateName)
+	content := renderTemplateUnit(bind)
 	existing, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return ops.write(path, templateUnit)
+		return ops.write(path, content)
 	case err != nil:
 		return fmt.Errorf("read %s: %w", path, err)
-	case strings.TrimSpace(string(existing)) == strings.TrimSpace(templateUnit):
+	case strings.TrimSpace(string(existing)) == strings.TrimSpace(content):
 		fmt.Fprintf(ops.out, "icky: template %s unchanged\n", path)
 		return nil
 	case force:
 		fmt.Fprintf(ops.out, "icky: template %s differs; overwriting (--force)\n", path)
-		return ops.write(path, templateUnit)
+		return ops.write(path, content)
 	default:
 		fmt.Fprintf(os.Stderr, "icky: warning: template %s differs from icky's; keeping existing (use --force to overwrite)\n", path)
 		return nil
 	}
 }
 
+// writeBindDropIn writes the TEMPLATE-level drop-in
+// icarus-serve@.service.d/wg-bind.conf, which applies to every %i instance
+// (unlike an instance-level icarus-serve@<PORT>.service.d/, which takes
+// precedence over it for that one instance). Identical content is a no-op;
+// differing content is an error unless force is set.
+func writeBindDropIn(ops *fileOps, unitDir, bind string, force bool) error {
+	dir := filepath.Join(unitDir, templateDropInDir)
+	target := filepath.Join(dir, bindDropInName)
+	want := bindDropInContent(bind)
+	existing, err := os.ReadFile(target)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return ops.write(target, want)
+	case err != nil:
+		return fmt.Errorf("read %s: %w", target, err)
+	case strings.TrimSpace(string(existing)) == strings.TrimSpace(want):
+		fmt.Fprintf(ops.out, "icky: template drop-in %s unchanged\n", target)
+		return nil
+	case force:
+		fmt.Fprintf(ops.out, "icky: template drop-in %s differs; overwriting (--force)\n", target)
+		return ops.write(target, want)
+	default:
+		return fmt.Errorf("%s already exists with different content; pass --force to overwrite", target)
+	}
+}
+
+// instanceExecStartOverrides scans icarus-serve@<PORT>.service.d/*.conf
+// (per-instance, NOT the template-level dir) for fragments that reset
+// ExecStart=. Such a fragment takes precedence over the template-level bind
+// drop-in for that one instance, which is confusing (if not fatal) once both
+// exist; callers use this to warn, never to delete anything.
+func instanceExecStartOverrides(unitDir string) (map[int][]string, error) {
+	entries, err := os.ReadDir(unitDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", unitDir, err)
+	}
+	res := map[int][]string{}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		m := dropInDirRE.FindStringSubmatch(e.Name())
+		if m == nil {
+			continue
+		}
+		port, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		confs, err := filepath.Glob(filepath.Join(unitDir, e.Name(), "*.conf"))
+		if err != nil {
+			return nil, fmt.Errorf("glob %s: %w", e.Name(), err)
+		}
+		for _, c := range confs {
+			data, err := os.ReadFile(c)
+			if err != nil {
+				continue
+			}
+			if hasExecStartLine(data) {
+				res[port] = append(res[port], c)
+			}
+		}
+	}
+	return res, nil
+}
+
+// hasExecStartLine reports whether a unit fragment contains a line beginning
+// with "ExecStart=" (a bare reset, or a reset followed by a new value).
+func hasExecStartLine(data []byte) bool {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		if strings.HasPrefix(strings.TrimSpace(sc.Text()), "ExecStart=") {
+			return true
+		}
+	}
+	return false
+}
+
 // writeDropIn writes icarus-serve@<PORT>.service.d/override.conf, renaming a
-// legacy overide.conf first. Identical content, or an existing drop-in whose
-// normalized WorkingDirectory already selects root, is a no-op; a different
-// WorkingDirectory is an error unless force is set.
-func writeDropIn(ops *fileOps, unitDir string, port int, root, home string, force bool) error {
+// legacy overide.conf first. Identical content is a no-op; a drop-in of
+// icky's own shape that already selects root is refreshed so its
+// ICARUS_UI_THEME tracks the ledger; a hand-extended drop-in selecting root is
+// kept as-is; a different WorkingDirectory is an error unless force is set.
+func writeDropIn(ops *fileOps, unitDir string, port int, root, home, theme string, force bool) error {
 	dir := filepath.Join(unitDir, fmt.Sprintf("icarus-serve@%d.service.d", port))
 	legacy := filepath.Join(dir, legacyDropIn)
 	target := filepath.Join(dir, dropInName)
@@ -295,7 +505,7 @@ func writeDropIn(ops *fileOps, unitDir string, port int, root, home string, forc
 		}
 	}
 
-	want := dropInContent(root)
+	want := dropInContent(root, theme)
 	cur, hasCur := workingDirectoryOf(targetData, home)
 	switch {
 	case !hasTarget:
@@ -304,6 +514,15 @@ func writeDropIn(ops *fileOps, unitDir string, port int, root, home string, forc
 		fmt.Fprintf(ops.out, "icky: drop-in %s unchanged\n", target)
 		return nil
 	case hasCur && cur == root:
+		// The file selects root but is not byte-equal to want. Rewrite it only
+		// to change the theme, and only when it is icky's own shape: a drop-in
+		// that merely SPELLS the root differently (a %h or quoted form) is left
+		// alone, as it always was, rather than being silently normalized under
+		// cover of a theme update.
+		if _, was, own := ickyDropInShape(targetData, home); own && was != theme {
+			fmt.Fprintf(ops.out, "icky: drop-in %s: ICARUS_UI_THEME %s -> %s\n", target, orNone(was), orNone(theme))
+			return ops.write(target, want)
+		}
 		fmt.Fprintf(ops.out, "icky: drop-in %s already selects %s (different syntax); keeping as-is\n", target, root)
 		return nil
 	case force:

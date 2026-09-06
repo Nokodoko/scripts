@@ -15,11 +15,14 @@ import (
 	"time"
 )
 
-// entry is one ledger row: a project root's port assignment.
+// entry is one ledger row: a project root's port assignment. Theme is
+// additive — a row written before themes existed simply has none, and older
+// readers ignore the field.
 type entry struct {
 	Port       int       `json:"port"`
 	AssignedAt time.Time `json:"assigned_at"`
 	Source     string    `json:"source,omitempty"` // "icky" or "import"
+	Theme      string    `json:"theme,omitempty"`
 }
 
 // ledger maps absolute, symlink-resolved project roots to ports.
@@ -113,12 +116,27 @@ func (l *ledger) save(path string) error {
 	return nil
 }
 
-// assign records root -> port and reports whether the ledger changed.
+// assign records root -> port and reports whether the ledger changed. A
+// remap keeps the project's theme: the palette identifies the project, not
+// the port.
 func (l *ledger) assign(root string, port int) bool {
-	if e, ok := l.Projects[root]; ok && e.Port == port {
+	prev, had := l.Projects[root]
+	if had && prev.Port == port {
 		return false
 	}
-	l.Projects[root] = entry{Port: port, AssignedAt: time.Now().UTC(), Source: "icky"}
+	l.Projects[root] = entry{Port: port, AssignedAt: time.Now().UTC(), Source: "icky", Theme: prev.Theme}
+	return true
+}
+
+// setTheme records root's theme and reports whether the ledger changed. A
+// root with no row yet is ignored; assign runs first.
+func (l *ledger) setTheme(root, theme string) bool {
+	e, ok := l.Projects[root]
+	if !ok || theme == "" || e.Theme == theme {
+		return false
+	}
+	e.Theme = theme
+	l.Projects[root] = e
 	return true
 }
 
@@ -156,42 +174,55 @@ func knownPorts(l *ledger, dropins map[int]dropIn) map[int]string {
 	return known
 }
 
+// allocation is the outcome of assigning a port to one project. New reports
+// whether the project did NOT already hold this port — the gate for the
+// one-shot side-effects (a fresh instance needs Vimium-C exclusion rules; a
+// re-run of an already-registered project does not).
+type allocation struct {
+	Port   int
+	Reason string
+	New    bool
+}
+
 // allocate picks the port for root. Same project reuses its port; an
 // explicit --port must not belong to another project or be listening; a
 // new project gets max(known)+1 (min basePort), skipping listening ports.
-func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, force bool) (int, string, error) {
+func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, force bool) (allocation, error) {
 	known := knownPorts(l, dropins)
 	cur, has := l.Projects[root]
+	fail := func(err error) (allocation, error) { return allocation{}, err }
 
 	if explicit != 0 {
 		if owner, ok := known[explicit]; ok && owner != root {
-			return 0, "", fmt.Errorf("port %d is already mapped to %s", explicit, owner)
+			return fail(fmt.Errorf("port %d is already mapped to %s", explicit, owner))
 		}
 		if has && cur.Port == explicit {
-			return explicit, "explicit --port, matches ledger", nil
+			return allocation{Port: explicit, Reason: "explicit --port, matches ledger"}, nil
 		}
 		if has && !force {
-			return 0, "", fmt.Errorf("project is already mapped to port %d; pass --force to remap to %d", cur.Port, explicit)
+			return fail(fmt.Errorf("project is already mapped to port %d; pass --force to remap to %d", cur.Port, explicit))
 		}
 		lst, err := listening(explicit)
 		if err != nil {
-			return 0, "", err
+			return fail(err)
 		}
 		if lst {
-			return 0, "", fmt.Errorf("port %d is already listening", explicit)
+			return fail(fmt.Errorf("port %d is already listening", explicit))
 		}
 		if has {
-			return explicit, fmt.Sprintf("explicit --port, remapped from %d; disable the old instance with: systemctl --user disable --now icarus-serve@%d.service", cur.Port, cur.Port), nil
+			return allocation{Port: explicit, New: true, Reason: fmt.Sprintf(
+				"explicit --port, remapped from %d; disable the old instance with: systemctl --user disable --now icarus-serve@%d.service",
+				cur.Port, cur.Port)}, nil
 		}
-		return explicit, "explicit --port", nil
+		return allocation{Port: explicit, Reason: "explicit --port", New: true}, nil
 	}
 
 	if has {
-		return cur.Port, "reused from ledger", nil
+		return allocation{Port: cur.Port, Reason: "reused from ledger"}, nil
 	}
 	for _, port := range sortedKeys(known) {
 		if known[port] == root {
-			return port, "reused from existing drop-in", nil
+			return allocation{Port: port, Reason: "reused from existing drop-in"}, nil
 		}
 	}
 
@@ -205,15 +236,15 @@ func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, forc
 		if _, taken := known[next]; !taken {
 			lst, err := listening(next)
 			if err != nil {
-				return 0, "", err
+				return fail(err)
 			}
 			if !lst {
-				return next, "allocated", nil
+				return allocation{Port: next, Reason: "allocated", New: true}, nil
 			}
 		}
 		next++
 	}
-	return 0, "", fmt.Errorf("no free port found above %d", basePort)
+	return fail(fmt.Errorf("no free port found above %d", basePort))
 }
 
 // listening reports whether 127.0.0.1:port already has a listener, by
@@ -239,6 +270,23 @@ func listeningCell(port int) string {
 		return "error"
 	}
 	return strconv.FormatBool(lst)
+}
+
+// sortedRoots returns the ledger's project roots in ledger order — by port
+// ascending, ties broken by root — the canonical iteration order every
+// consumer (--list, the Projects/ view, the theme round-robin) shares.
+func sortedRoots(l *ledger) []string {
+	roots := make([]string, 0, len(l.Projects))
+	for root := range l.Projects {
+		roots = append(roots, root)
+	}
+	sort.Slice(roots, func(i, j int) bool {
+		if l.Projects[roots[i]].Port != l.Projects[roots[j]].Port {
+			return l.Projects[roots[i]].Port < l.Projects[roots[j]].Port
+		}
+		return roots[i] < roots[j]
+	})
+	return roots
 }
 
 func sortedPorts(m map[int]dropIn) []int {
