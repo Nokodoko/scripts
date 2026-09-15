@@ -22,6 +22,7 @@ STATE_FILE="/tmp/dwm-monitor-state"
 BUILD_LOG="/tmp/dwm_build.log"
 BASE_DIR="/home/n0ko/bling/dwm"
 PERTAG_DIR="/home/n0ko/bling/dwm-pertag"
+SINGLETAG_DIR="/home/n0ko/bling/dwm-singletag"   # git worktree, branch 'singletag' (suckless single_tagset port)
 DWM_BIN="/usr/local/bin/dwm"
 SCRIPTS_DIR="/home/n0ko/scripts"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -170,8 +171,8 @@ elif [[ "$VERSION" == "mobile" ]]; then
     LABEL="mobile (eDP-1 + DP-1 strip)"
     CONFIG_SRC="config.mobile.h"
 elif [[ "$VERSION" == "singletag" ]]; then
-    SRC_DIR="$PERTAG_DIR"
-    LABEL="singletag (eDP-1 + side + strip)"
+    SRC_DIR="$SINGLETAG_DIR"
+    LABEL="singletag (single_tagset, one tag per monitor)"
     CONFIG_SRC="config.tri.h"
 else
     SRC_DIR="$BASE_DIR"
