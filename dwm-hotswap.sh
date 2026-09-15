@@ -1,6 +1,6 @@
 #!/bin/bash
 # dwm-hotswap.sh - Unified dwm build-and-restart script
-# Usage: dwm-hotswap.sh [base|pertag|pertag-multi|mobile]
+# Usage: dwm-hotswap.sh [base|pertag|pertag-multi|mobile|singletag]
 #        dwm-hotswap.sh --verify
 #
 # Builds the appropriate dwm version, installs it, and kills the running
@@ -48,6 +48,16 @@ connected_external_count() {
     printf '%s\n' "${n:-0}"
 }
 
+# True when any connected external lists a 3840x2160 mode — the old 4K desk
+# (lewis-layout.sh / pertag-multi). Otherwise ≥2 externals means the docked
+# eDP-1 + 1920x1200 side + 2560x720 strip layout (tri-layout.sh / singletag).
+has_4k_external() {
+    xrandr --query 2>/dev/null | awk '
+        /^[^ ]/ { f = ($1 != "eDP-1" && $2 == "connected") }
+        f && /^ / && $1 == "3840x2160" { found = 1; exit }
+        END { exit !found }'
+}
+
 # Populates ST_VERSION/ST_BINHASH/ST_OUTPUTS from the state file if it's in
 # the current key=value format and complete. Returns 1 (globals blanked) for
 # a missing file, the legacy bare-word format, or a truncated file.
@@ -77,13 +87,20 @@ apply_layout_for_reality() {
     local ext_count
     ext_count=$(connected_external_count)
     if [[ "$ext_count" -ge 2 ]]; then
-        # lewis-layout.sh ends by re-invoking this script for pertag-multi.
-        # That nested call hits our own flock (held for this process's
-        # lifetime) and fails fast with "another hotswap in progress" — safe
-        # and expected here, since the binary is already verified; only the
-        # xrandr geometry lewis-layout.sh applies first is what we need.
-        "$SCRIPTS_DIR/lewis-layout.sh" || true
-        echo "3-monitor stacked ($(current_outputs))"
+        if has_4k_external; then
+            # lewis-layout.sh ends by re-invoking this script for pertag-multi.
+            # That nested call hits our own flock (held for this process's
+            # lifetime) and fails fast with "another hotswap in progress" — safe
+            # and expected here, since the binary is already verified; only the
+            # xrandr geometry lewis-layout.sh applies first is what we need.
+            "$SCRIPTS_DIR/lewis-layout.sh" || true
+            echo "3-monitor 4K desk ($(current_outputs))"
+        else
+            # tri-layout.sh honours DWM_HOTSWAP_NOSWAP so it applies geometry
+            # only and never re-enters this script.
+            DWM_HOTSWAP_NOSWAP=1 "$SCRIPTS_DIR/tri-layout.sh" || true
+            echo "3-monitor eDP-1+side+strip ($(current_outputs))"
+        fi
     elif [[ "$ext_count" -eq 1 ]]; then
         "$SCRIPTS_DIR/mobile-layout.sh"
         echo "eDP-1+ext stacked ($(current_outputs))"
@@ -116,8 +133,8 @@ fi
 VERSION="${1:-base}"
 
 # Validate argument
-if [[ "$VERSION" != "base" && "$VERSION" != "pertag" && "$VERSION" != "pertag-multi" && "$VERSION" != "mobile" ]]; then
-    notify-send "dwm hotswap" "Invalid version: $VERSION (use 'base', 'pertag', 'pertag-multi', or 'mobile')" --urgency=critical
+if [[ "$VERSION" != "base" && "$VERSION" != "pertag" && "$VERSION" != "pertag-multi" && "$VERSION" != "mobile" && "$VERSION" != "singletag" ]]; then
+    notify-send "dwm hotswap" "Invalid version: $VERSION (use 'base', 'pertag', 'pertag-multi', 'mobile', or 'singletag')" --urgency=critical
     exit 1
 fi
 
@@ -152,6 +169,10 @@ elif [[ "$VERSION" == "mobile" ]]; then
     SRC_DIR="$PERTAG_DIR"
     LABEL="mobile (eDP-1 + DP-1 strip)"
     CONFIG_SRC="config.mobile.h"
+elif [[ "$VERSION" == "singletag" ]]; then
+    SRC_DIR="$PERTAG_DIR"
+    LABEL="singletag (eDP-1 + side + strip)"
+    CONFIG_SRC="config.tri.h"
 else
     SRC_DIR="$BASE_DIR"
     LABEL="base (single-monitor)"
@@ -209,6 +230,10 @@ if [[ "$VERSION" == "pertag-multi" ]]; then
         --bg-fill ~/Pictures/archCraft.png) &
 elif [[ "$VERSION" == "mobile" ]]; then
     (sleep 2 && feh --bg-fill ~/Pictures/archCraft.png \
+        --bg-fill ~/Pictures/archCraft.png) &
+elif [[ "$VERSION" == "singletag" ]]; then
+    (sleep 2 && feh --bg-fill ~/Pictures/archCraft.png \
+        --bg-fill ~/Pictures/archCraft.png \
         --bg-fill ~/Pictures/archCraft.png) &
 else
     (sleep 2 && feh --bg-fill ~/Pictures/archCraft.png) &

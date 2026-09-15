@@ -95,6 +95,14 @@ count_dp() {
     printf '%s\n' "${n:-0}"
 }
 
+# True when any connected external lists a 3840x2160 mode (the old 4K desk).
+has_4k_external() {
+    xrandr --query 2>/dev/null | awk '
+        /^[^ ]/ { f = ($1 != "eDP-1" && $2 == "connected") }
+        f && /^ / && $1 == "3840x2160" { found = 1; exit }
+        END { exit !found }'
+}
+
 # Turn off any DP output that is disconnected but still holds a mode/CRTC — a
 # "phantom" monitor. Xinerama keeps reporting it, so dwm sees an extra screen
 # (and an extra tag set) until the CRTC is freed. Used on undock and before
@@ -157,10 +165,19 @@ handle_hotplug() {
         log "Hotplug event: $dp_count external DP outputs detected"
 
         if [[ "$dp_count" -ge 2 ]]; then
-            log "Dock detected, switching to 3-monitor layout"
             switch_to_ethernet
             if wait_for_crtcs; then
-                /home/n0ko/scripts/lewis-layout.sh 2>&1 | while read -r line; do log "$line"; done
+                if has_4k_external; then
+                    # Old 4K desk: two 3840x2160 panels -> pertag-multi.
+                    log "Dock detected (4K externals), switching to lewis 3-monitor layout"
+                    /home/n0ko/scripts/lewis-layout.sh 2>&1 | while read -r line; do log "$line"; done
+                else
+                    # eDP-1 + 1920x1200 side + 2560x720 strip -> singletag.
+                    # tri-layout.sh applies ~/.screenlayout/3monitors.sh geometry
+                    # (outputs detected dynamically) then hotswaps dwm itself.
+                    log "Dock detected, switching to tri layout (singletag)"
+                    /home/n0ko/scripts/tri-layout.sh 2>&1 | while read -r line; do log "$line"; done
+                fi
             else
                 log "ERROR: Could not get CRTCs ready, staying on eDP-1"
             fi
