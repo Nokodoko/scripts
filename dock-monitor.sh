@@ -5,8 +5,22 @@
 
 set -euo pipefail
 
-export DISPLAY=:0
+# DISPLAY is resolved per event from the X server that owns the active VT
+# (lewis has run :0 on tty1 and :1 on tty4 at the same time; talking to the
+# wrong one silently no-ops, see ~/bling/dwm/lessons/idle-panel-blanking.md).
+export DISPLAY="${DISPLAY:-:0}"
 export XAUTHORITY=/home/n0ko/.Xauthority
+
+active_display() {
+    local vt line
+    vt=$(cat /sys/class/tty/tty0/active)
+    vt="vt${vt#tty}"
+    while read -r line; do
+        [[ "$line" == *" $vt "* ]] || continue
+        [[ "$line" =~ \ (:[0-9]+)\  ]] && { echo "${BASH_REMATCH[1]}"; return 0; }
+    done < <(pgrep -a -x Xorg)
+    return 1
+}
 export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 
 LOCKFILE="/tmp/dock-monitor-action.lock"
@@ -14,6 +28,41 @@ DEBOUNCE_SECONDS=5
 LAST_ACTION_FILE="/tmp/dock-monitor-last"
 
 log() { echo "[dock-monitor] $(date '+%H:%M:%S') $*"; }
+
+# ── Topology gate ─────────────────────────────────────────────────────────────
+# `xset dpms force off` emits a DRM `change` uevent of its own. Without this
+# gate, idle-suspend blanking the panels wakes this handler, which runs
+# wait_for_crtcs -> `xrandr --output DP-x --off`, and that modeset resets the X
+# idle counter to ~0 AND re-lights the panels. idle-suspend then sees idle <
+# DPMS_SEC, forces DPMS on, the counter climbs back to DPMS_SEC, and the cycle
+# repeats every ~30 s: the panels strobe for as long as the desk stays idle.
+# (Verified 2026-09-24: idle 290830ms -> 1088ms across that one --off.)
+#
+# So: act only when the connected-output set has really changed. It is NOT
+# enough to compare the fingerprint at the instant the uevent arrives. Powering
+# a DisplayPort/HDMI panel down makes it drop its hotplug detect line, so the
+# connected set blinks for ~1-15 s and then comes back by itself. Observed on
+# lewis: `DP-1,DP-2,eDP-1,HDMI-1` -> `DP-1,DP-2,eDP-1` -> back, at +5 s in one
+# run and +14.5 s in another, with the panels never touched by a human.
+# A real dock/undock does not blink: the new set is stable.
+#
+# Hence the gate requires the change to PERSIST. On an event that differs from
+# the last acted topology, re-read after TOPOLOGY_CONFIRM_SEC and act only if
+# it still differs. Cost: a genuine dock is applied TOPOLOGY_CONFIRM_SEC later
+# than before. Benefit: a DPMS cycle never re-modesets, so the panels stay dark.
+#
+# Deliberately the connected SET only, not modes or positions: those are what
+# this script itself rewrites, and including them would make our own action
+# look like a fresh hotplug.
+#
+# State lives in a FILE, not a shell variable: handle_hotplug is invoked as
+# `handle_hotplug &`, so a parent-shell variable would never be updated.
+TOPOLOGY_FILE="/tmp/dock-monitor-topology"
+TOPOLOGY_CONFIRM_SEC="${TOPOLOGY_CONFIRM_SEC:-20}"
+
+topology_fingerprint() {
+    xrandr --query 2>/dev/null | awk '/ connected /{print $1}' | sort | paste -sd, -
+}
 
 # ── NIC switching ──────────────────────────────────────────────────────────────
 # On dock: bring up eth0 with DHCP, disable wlan0
@@ -140,6 +189,11 @@ wait_for_crtcs() {
 }
 
 handle_hotplug() {
+    local d
+    if d=$(active_display) && [[ "$d" != "$DISPLAY" ]]; then
+        log "Active X server is $d (was $DISPLAY), switching"
+        export DISPLAY="$d"
+    fi
     # Debounce: skip if we acted within DEBOUNCE_SECONDS
     if [[ -f "$LAST_ACTION_FILE" ]]; then
         local last now diff
@@ -155,6 +209,31 @@ handle_hotplug() {
     # Single-instance lock for the action phase
     (
         flock -n 200 || { log "Another action in progress, skipping"; return; }
+
+        # Topology gate: act only on a change that PERSISTS (see the gate
+        # header -- powering a panel down blinks the connected set for up to
+        # ~15 s). An empty fingerprint means xrandr could not be read (X
+        # restarting, wrong DISPLAY); treat that as unknown and fall through to
+        # the normal path rather than silently swallowing a real dock event.
+        local topo prev
+        topo=$(topology_fingerprint)
+        prev=$(cat "$TOPOLOGY_FILE" 2>/dev/null || true)
+        if [[ -n "$topo" && "$topo" == "$prev" ]]; then
+            log "No topology change ($topo), ignoring event (DPMS-induced uevent?)"
+            return
+        fi
+
+        # Differs now -- but is it the power-down blink, or a real dock?
+        log "Topology differs ('$prev' -> '$topo'); confirming over ${TOPOLOGY_CONFIRM_SEC}s"
+        sleep "$TOPOLOGY_CONFIRM_SEC"
+        local settled
+        settled=$(topology_fingerprint)
+        if [[ -n "$settled" && "$settled" == "$prev" ]]; then
+            log "Topology settled back to '$settled' -- transient (DPMS power blink), ignoring"
+            return
+        fi
+        log "Topology change confirmed: '${prev:-<unknown>}' -> '${settled:-$topo}'"
+        printf '%s\n' "${settled:-$topo}" > "$TOPOLOGY_FILE"
 
         date +%s > "$LAST_ACTION_FILE"
 
@@ -203,6 +282,18 @@ handle_hotplug() {
 }
 
 log "Starting dock monitor (event-driven, no polling)"
+
+# Seed the topology gate so the first DPMS-induced uevent after start is seen
+# as "nothing changed". If X is not up yet the fingerprint is empty and we
+# write nothing: an unknown baseline must fall through to the real path rather
+# than swallow a genuine dock event.
+SEED=$(topology_fingerprint)
+if [[ -n "$SEED" ]]; then
+    printf '%s\n' "$SEED" > "$TOPOLOGY_FILE"
+    log "Baseline topology: $SEED"
+else
+    log "Baseline topology unknown (X not readable yet); first event will act"
+fi
 
 # Block on udevadm monitor — zero CPU when idle.
 # Filter to DRM subsystem change events (hotplug).
