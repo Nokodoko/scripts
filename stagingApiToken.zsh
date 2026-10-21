@@ -10,7 +10,7 @@ dun='dunstify -h int:value:'
 
 #MAKING TOKEN
 makeToken(){
-    stagingToken $1 | rg -i -A 1 core | sed -n 2p | xclip -sel c
+    stagingToken $1 | rg -i -A 1 core | sed -n 2p | wl-copy
 }
 
 #USER INFORMATION
