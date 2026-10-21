@@ -158,20 +158,18 @@ run_pass() {
         notify -u critical "pass" "no password found for $pick"
         return 1
     fi
-    # xclip forks to become the X selection owner; when this script exits,
-    # kitty-lister closes and SIGHUPs the process group, killing the
+    # wl-copy forks to become the Wayland selection owner; when this script
+    # exits, kitty-lister closes and SIGHUPs the process group, killing the
     # selection owner before any consumer can paste (no clipboard manager
-    # is running to persist it). setsid -f detaches xclip into its own
+    # is running to persist it). setsid -f detaches wl-copy into its own
     # session so it survives the terminal teardown.
     #
-    # Do NOT use -loops 1: many X clients (notification daemons, the WM,
-    # even xclip's own selection probe) request TARGETS conversion as soon
-    # as ownership changes — that probe consumes the single "loop" and
-    # xclip exits before the user can actually paste, so Ctrl+V yields
-    # nothing. The 45s explicit clear below is the lifetime control.
-    printf '%s' "$password" | setsid -f xclip -selection clipboard -i >/dev/null 2>&1
+    # Do NOT use --paste-once: clipboard probes from other clients can
+    # consume it before the user actually pastes. The 45s explicit clear
+    # below is the lifetime control.
+    printf '%s' "$password" | setsid -f wl-copy >/dev/null 2>&1
     notify "pass" "copied ${pick}; clears in 45s"
-    ( sleep 45 && printf '' | setsid -f xclip -selection clipboard -i >/dev/null 2>&1 ) >/dev/null 2>&1 &
+    ( sleep 45 && setsid -f wl-copy --clear >/dev/null 2>&1 ) >/dev/null 2>&1 &
     disown 2>/dev/null || true
     exit 0
 }
