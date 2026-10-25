@@ -43,8 +43,9 @@ type options struct {
 	list          bool
 	genBindDropIn bool
 
-	// Remote-dispatch (--remote-host): provision this project's
-	// icarus-serve on another host instead of locally. See remote.go.
+	// Remote-dispatch (--remote-host, or $ICKY_REMOTE_HOST): provision this
+	// project's icarus-serve on another host instead of locally. See
+	// remote.go. local forces local mode even when $ICKY_REMOTE_HOST is set.
 	remoteHost     string
 	remoteDir      string
 	remoteIcky     string
@@ -52,6 +53,13 @@ type options struct {
 	remoteBind     string
 	rsyncExclude   stringList
 	remoteEnv      stringList
+	local          bool
+
+	// sync and syncDelete gate re-syncing an ALREADY-provisioned remote
+	// project tree (runRemote only ever does the initial copy on its own;
+	// see remote.go). syncDelete requires sync.
+	sync       bool
+	syncDelete bool
 }
 
 // stringList is a flag.Value collecting repeated occurrences of one flag,
@@ -114,9 +122,21 @@ EXAMPLES
   icky --bind 10.0.0.4 --gen-bind-dropin
                                         # write a template-level drop-in binding EVERY existing
                                         # instance to 10.0.0.4; prints the restart commands to run
+  icky                                 # with $ICKY_REMOTE_HOST=monty set: provisions on monty,
+                                        # deriving its ledger state dir over ssh automatically
+  icky --local                         # force local mode even if $ICKY_REMOTE_HOST is set
   icky --remote-host monty --remote-env XDG_STATE_HOME=/data/icarus/home/.local/state
                                         # rsync this project to monty:/data/icarus/projects/<name>
                                         # and run icky there over ssh instead of locally
+  icky --remote-host monty             # (later run, project already synced) ensures the unit and
+                                        # ledger row exist; does NOT rsync again
+  icky --remote-host monty --sync      # push this project's files to monty again (rsync --update,
+                                        # never deletes anything there)
+  icky --remote-host monty --sync --delete
+                                        # mirror this project onto monty exactly (rsync --delete)
+
+ENVIRONMENT
+  ICKY_REMOTE_HOST   default for --remote-host when it is not passed explicitly; --local ignores it
 
 FILES
   ${XDG_STATE_HOME:-~/.local/state}/icky/ports.json                port ledger
@@ -151,7 +171,10 @@ func run(args []string) error {
 	flags.StringVar(&o.remoteMetaRoot, "remote-meta-root", "", "--meta-root to pass the remote icky (a path on the REMOTE host; local --meta-root is never sent across)")
 	flags.StringVar(&o.remoteBind, "remote-bind", "", "--bind to pass the remote icky; omitted by default so it derives its own default from its existing template")
 	flags.Var(&o.rsyncExclude, "rsync-exclude", "additional rsync --exclude pattern for --remote-host (repeatable; node_modules, __pycache__, .venv are always excluded)")
-	flags.Var(&o.remoteEnv, "remote-env", "KEY=VALUE exported before the remote icky runs, for --remote-host (repeatable), e.g. --remote-env XDG_STATE_HOME=/data/icarus/home/.local/state")
+	flags.Var(&o.remoteEnv, "remote-env", "KEY=VALUE exported before the remote icky runs, for --remote-host (repeatable), e.g. --remote-env XDG_STATE_HOME=/data/icarus/home/.local/state; XDG_STATE_HOME is derived automatically over ssh when not given")
+	flags.BoolVar(&o.local, "local", false, "force local mode even if $ICKY_REMOTE_HOST is set")
+	flags.BoolVar(&o.sync, "sync", false, "with --remote-host: push this project's files to the remote again (rsync --update, no --delete); without --sync, a remote project tree that already exists is never re-synced")
+	flags.BoolVar(&o.syncDelete, "delete", false, "with --sync: mirror the remote project tree exactly (rsync --delete) instead of the default update-only push")
 	flags.Usage = usage(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -169,6 +192,9 @@ func run(args []string) error {
 		if err := validateBindAddr(o.bind); err != nil {
 			return fmt.Errorf("--bind %w", err)
 		}
+	}
+	if err := applyRemoteDefaults(&o, os.Getenv); err != nil {
+		return err
 	}
 
 	p, err := resolvePaths()
@@ -192,6 +218,32 @@ func run(args []string) error {
 		bind = effectiveBind(p.unitDir)
 	}
 	return bootstrap(os.Stdout, p, o, bind)
+}
+
+// applyRemoteDefaults resolves --local / --remote-host / $ICKY_REMOTE_HOST
+// into o.remoteHost, and validates --sync/--delete. getenv is injected
+// (os.Getenv in production) so a test covers the $ICKY_REMOTE_HOST default
+// without mutating the real process environment via t.Setenv racing other
+// parallel tests, and without needing to capture run()'s stdout.
+//
+// An explicit --remote-host always wins. Otherwise, unless --local forces
+// local mode, $ICKY_REMOTE_HOST supplies the default — this is what lets a
+// plain `icky` on a host like lewis, with ICKY_REMOTE_HOST=monty exported
+// in its shell init, provision on monty with no flags at all.
+func applyRemoteDefaults(o *options, getenv func(string) string) error {
+	if o.local && o.remoteHost != "" {
+		return fmt.Errorf("--local and --remote-host are mutually exclusive")
+	}
+	if !o.local && o.remoteHost == "" {
+		o.remoteHost = getenv("ICKY_REMOTE_HOST")
+	}
+	if o.syncDelete && !o.sync {
+		return fmt.Errorf("--delete requires --sync")
+	}
+	if o.sync && o.remoteHost == "" {
+		return fmt.Errorf("--sync requires --remote-host (or $ICKY_REMOTE_HOST)")
+	}
+	return nil
 }
 
 func resolvePaths() (paths, error) {

@@ -9,6 +9,59 @@ import (
 	"time"
 )
 
+const (
+	succeed = "\u2713"
+	failed  = "\u2717"
+)
+
+// TestApplyRemoteDefaults covers the env-default and --local/--sync/--delete
+// validation icky's workflow depends on: a plain `icky` on a host whose
+// shell init exports ICKY_REMOTE_HOST must default to remote mode with no
+// flags at all, --local must override that default back to local, and
+// --sync/--delete must only ever make sense alongside --remote-host.
+func TestApplyRemoteDefaults(t *testing.T) {
+	tt := []struct {
+		name       string
+		o          options
+		env        string
+		wantHost   string
+		wantErrHas string
+	}{
+		{name: "env default fills remoteHost", o: options{}, env: "monty", wantHost: "monty"},
+		{name: "explicit --remote-host wins over env", o: options{remoteHost: "lewis"}, env: "monty", wantHost: "lewis"},
+		{name: "--local forces local even with env set", o: options{local: true}, env: "monty", wantHost: ""},
+		{name: "no env, no flag: stays local", o: options{}, env: "", wantHost: ""},
+		{name: "--local with --remote-host is an error", o: options{local: true, remoteHost: "monty"}, wantErrHas: "mutually exclusive"},
+		{name: "--delete without --sync is an error", o: options{remoteHost: "monty", syncDelete: true}, wantErrHas: "--delete requires --sync"},
+		{name: "--sync without a remote host is an error", o: options{sync: true}, wantErrHas: "--sync requires --remote-host"},
+		{name: "--sync with env-derived remote host is fine", o: options{sync: true}, env: "monty", wantHost: "monty"},
+	}
+
+	t.Log("Given icky's --local / --remote-host / $ICKY_REMOTE_HOST / --sync defaulting rules.")
+	for i, test := range tt {
+		t.Logf("\tTest %d:\tWhen %s", i, test.name)
+		{
+			getenv := func(string) string { return test.env }
+			o := test.o
+			err := applyRemoteDefaults(&o, getenv)
+			if test.wantErrHas != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErrHas) {
+					t.Fatalf("\t%s\tTest %d:\tapplyRemoteDefaults error = %v, want containing %q", failed, i, err, test.wantErrHas)
+				}
+				t.Logf("\t%s\tTest %d:\tgot the expected error.", succeed, i)
+				continue
+			}
+			if err != nil {
+				t.Fatalf("\t%s\tTest %d:\tapplyRemoteDefaults: %v", failed, i, err)
+			}
+			if o.remoteHost != test.wantHost {
+				t.Fatalf("\t%s\tTest %d:\tremoteHost = %q, want %q", failed, i, o.remoteHost, test.wantHost)
+			}
+			t.Logf("\t%s\tTest %d:\tremoteHost resolved to %q.", succeed, i, o.remoteHost)
+		}
+	}
+}
+
 func TestBootstrapUnparks(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "fizzbuzz")

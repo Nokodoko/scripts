@@ -21,7 +21,14 @@ loopback port (spec: `~/icarus_server.md`). Go stdlib; `go build -o icky .`; bin
                         # opt out of an individual init side-effect
     icky --remote-host HOST
                         # provision this project's icarus-serve on HOST instead of locally:
-                        # rsync the project tree across, then run icky there over ssh
+                        # rsync the project tree across (first time only), then run icky there over ssh
+    icky                # with $ICKY_REMOTE_HOST set (e.g. monty), remote mode with NO flags at all
+    icky --local        # force local mode even if $ICKY_REMOTE_HOST is set
+    icky --remote-host HOST --sync
+                        # the remote project tree already exists: push local files again (rsync --update,
+                        # never --delete)
+    icky --remote-host HOST --sync --delete
+                        # mirror the remote project tree onto local exactly (rsync --delete)
 
 ## Project root
 Nearest ancestor with `.icarus/`, else `AGENTS.md`/`agents.md`, else `git rev-parse
@@ -176,24 +183,36 @@ never misreported as down.
     the literal `/usr/local/bin/icarus`, not a home-relative path) — `%h` is unsupported in this
     drop-in context on this host.
 
-## Remote dispatch (`--remote-host`)
+## Remote dispatch (`--remote-host`, or `$ICKY_REMOTE_HOST`)
 `cd` into a project on one host and provision its `icarus-serve` instance on ANOTHER host — the
 icarus_gateway shape, where a developer's workstation (e.g. lewis) drives the primary serve host
-(e.g. monty) over the mesh. Local mode (no `--remote-host`) is completely unchanged by this: every
-flag below is additive and the local ledger/unit/symlink/Vimium-C path never runs for a
-`--remote-host` invocation.
+(e.g. monty) over the mesh. Local mode is completely unchanged by this: every flag below is
+additive and the local ledger/unit/symlink/Vimium-C path never runs for a remote-dispatched
+invocation.
+
+**Default remote host.** `--remote-host` wins if given; otherwise, unless `--local` is passed,
+icky reads `$ICKY_REMOTE_HOST` as the default. This is what lets lewis's shell init export
+`ICKY_REMOTE_HOST=monty` once (see `exports.zsh`) and have a plain `icky` with no flags provision
+on monty — the workflow this tool exists for. `--local` forces local mode even when the variable
+is set.
 
     icky --remote-host monty
-                           # rsync this project to <remote-dir>/<basename>, then run icky there over ssh
+                           # rsync this project to <remote-dir>/<basename> ONLY if it does not
+                           # already exist there, then run icky over ssh every time
+    icky                   # same, reading $ICKY_REMOTE_HOST for the host
+    icky --local           # force local mode even if $ICKY_REMOTE_HOST is set
     icky --remote-host monty --remote-dir /data/icarus/projects
                            # (default shown) the remote parent directory project trees sync under
     icky --remote-host monty --remote-icky /data/icarus/home/.local/bin/icky
                            # remote icky binary to invoke (default: "icky" on the remote $PATH)
     icky --remote-host monty --remote-env XDG_STATE_HOME=/data/icarus/home/.local/state
-                           # KEY=VALUE exported before the remote icky runs (repeatable)
+                           # KEY=VALUE exported before the remote icky runs (repeatable); derived
+                           # automatically over ssh when not given — see "Ledger state dir" below
     icky --remote-host monty --remote-meta-root /home/n0ko/Programs/ai/icarus
                            # --meta-root to pass the remote icky (a REMOTE path; local --meta-root
-                           # is never sent across, since it names a local filesystem location)
+                           # is never sent across, since it names a local filesystem location).
+                           # Usually unnecessary: the remote icky's own resolveMetaRoot already
+                           # finds the right meta root from whichever ledger it loads.
     icky --remote-host monty --remote-bind 10.0.0.1
                            # --bind to pass the remote icky; omit it (the default) and the remote
                            # icky derives its own bind from ITS OWN existing template — this host
@@ -202,22 +221,61 @@ flag below is additive and the local ledger/unit/symlink/Vimium-C path never run
                            # additional rsync --exclude (repeatable; node_modules, __pycache__,
                            # .venv are always excluded, matching the gateway cutover's own sync)
 
+### Copy safety: rsync runs once, not on every invocation
+The FIRST time `<remote-dir>/<name>` is seen on the remote host, icky does a full
+`rsync -a --delete <excludes> <root> <remote-host>:<remote-dir>/` (source without a trailing
+slash, so the directory itself lands under `<remote-dir>`, not just its contents; the destination
+is always HOST-QUALIFIED — never a bare local path, which would silently copy onto the host running
+icky instead of reaching the remote one). On every LATER run against that same project, icky does
+**not** rsync at all — it only ssh's over to make sure the unit is enabled and the ledger row
+exists, exactly like a local re-run is a no-op once a project is registered.
+
+    icky --remote-host monty --sync            # push local files again: rsync --update, no --delete
+    icky --remote-host monty --sync --delete    # mirror local onto remote exactly: rsync --delete
+
+`--delete` requires `--sync` (there is nothing to mirror or push on a tree icky has decided not to
+touch). Plain `--sync` never removes a file that only exists remotely — `--update` means a newer
+file on the remote side is left alone, so nothing already on monty is silently clobbered by an
+older lewis checkout. A plain `--dry-run` against a project that already exists remotely, with no
+`--sync`, still runs a read-only `rsync --dry-run --itemize-changes` and prints whatever differs,
+so you can see what `--sync` *would* change without ever running it.
+
+### Ledger state dir (the two-ledger trap, derived automatically)
+A project registered on the remote host must land in the SAME `ports.json` the gateway's
+`GET /config/instances` (the web UI's `instance -> new project` picker) reads — not whatever
+`$XDG_STATE_HOME`/`$HOME` happens to be in the ssh session's ordinary login environment. Unless
+`--remote-env XDG_STATE_HOME=...` is given explicitly, icky asks the remote host, over ssh, for its
+own `icarus-gateway.service`'s `XDG_STATE_HOME` (`systemctl --user show icarus-gateway.service -p
+Environment --value`) and exports that before running the remote icky. A host with no
+`icarus-gateway.service` (or unreachable) is not an error — there's just nothing to derive, and the
+remote icky falls back to its own ordinary default.
+
 What happens, in order:
 1. The project root is resolved locally, exactly as in local mode.
-2. `rsync -a --delete <excludes> <root> <remote-host>:<remote-dir>/` pushes the tree (source
-   without a trailing slash, so the directory itself lands under `<remote-dir>`, not just its
-   contents).
-3. `ssh <remote-host> -- sh -c '<env...> <remote-icky> --dir <remote-dir>/<name> ...'` runs icky
-   there with the translated flags (`--port`, `--theme`, `--no-theme`, `--force`, `--no-enable`,
-   `--no-symlink`, `--dry-run` pass straight through; `--no-vimium` is always added, since
-   Vimium-C lives in a browser on THIS host, never the remote one).
-4. The REMOTE icky does everything local mode does there: ledger, units, activation, Projects/
-   symlink, theme. This host's `--dry-run` narrates both commands and runs neither — `--remote-host`
-   obeys the same dry-run contract as every other side-effect.
+2. icky probes, over ssh, whether `<remote-dir>/<name>` already exists, and derives
+   `XDG_STATE_HOME` as above — both read-only, and both run even under `--dry-run`, since the rsync
+   decision and the ledger path ARE the things `--dry-run` exists to narrate accurately, not guess.
+3. rsync runs per "Copy safety" above (once, or on `--sync`).
+4. `ssh <remote-host> -- sh -c 'PATH="$HOME/.local/bin:$PATH" <env...> <remote-icky> --dir
+   <remote-dir>/<name> ...'` runs icky there with the translated flags (`--port`, `--theme`,
+   `--no-theme`, `--force`, `--no-enable`, `--no-symlink`, `--dry-run` pass straight through;
+   `--no-vimium` is always added, since Vimium-C lives in a browser on THIS host, never the remote
+   one). The `PATH="$HOME/.local/bin:$PATH"` prefix is load-bearing, not cosmetic: `ssh host --
+   cmd` runs `cmd` through a non-interactive, non-login shell that sources NO profile at all — not
+   `.bashrc`, not `.zshrc`, not `.profile` — so a remote icky installed under the ordinary
+   `$HOME/.local/bin` (where this project's own install step puts it) is invisible to a bare `icky`
+   lookup even though an interactive login to the same host finds it immediately. Without this
+   prefix, the whole remote dispatch silently did nothing: ssh itself exits 0 (it only reports
+   failures of the SSH session, not of a command that was never found inside it), so there was no
+   error, no ledger row, and no unit — just a dry-run that narrated correctly and a real run that
+   looked identical but changed nothing on the remote side.
+5. The REMOTE icky does everything local mode does there: ledger, units, activation, Projects/
+   symlink, theme. This host's `--dry-run` narrates the rsync/ssh commands and runs neither —
+   remote dispatch obeys the same dry-run contract as every other side-effect.
 
-Vimium-C exclusion rules are not applied automatically in `--remote-host` mode (there is no local
-port to match against a remote bind address yet); add them by hand if your browser reaches the
-remote instance directly. `--list` is always local — check a remote host's ledger with
+Vimium-C exclusion rules are not applied automatically in remote mode (there is no local port to
+match against a remote bind address yet); add them by hand if your browser reaches the remote
+instance directly. `--list` is always local — check a remote host's ledger with
 `ssh <remote-host> icky --list` (or the right `XDG_STATE_HOME`, see "The two-ledger trap" above).
 
 ## Deviations from the spec (deliberate)
