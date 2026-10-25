@@ -239,6 +239,47 @@ func TestValidateBindAddr(t *testing.T) {
 	}
 }
 
+// TestEffectiveBind covers Goal 2: no --bind should match whatever a live
+// template already renders, not a hardcoded default, and a host with no
+// template yet must still fall back to defaultBind (the fresh-install
+// case TestRenderTemplateUnit locks down).
+func TestEffectiveBind(t *testing.T) {
+	t.Run("no template yet falls back to defaultBind", func(t *testing.T) {
+		unitDir := t.TempDir()
+		if got := templateBind(unitDir); got != "" {
+			t.Fatalf("templateBind on an empty dir = %q, want \"\"", got)
+		}
+		if got := effectiveBind(unitDir); got != defaultBind {
+			t.Fatalf("effectiveBind on an empty dir = %q, want %q", got, defaultBind)
+		}
+	})
+
+	t.Run("derives the bind from an existing template", func(t *testing.T) {
+		unitDir := t.TempDir()
+		path := filepath.Join(unitDir, templateName)
+		if err := os.WriteFile(path, []byte(renderTemplateUnit("10.0.0.1")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := templateBind(unitDir); got != "10.0.0.1" {
+			t.Fatalf("templateBind = %q, want %q", got, "10.0.0.1")
+		}
+		if got := effectiveBind(unitDir); got != "10.0.0.1" {
+			t.Fatalf("effectiveBind = %q, want %q", got, "10.0.0.1")
+		}
+	})
+
+	t.Run("a hand-edited template without --addr HOST:%i is ignored", func(t *testing.T) {
+		unitDir := t.TempDir()
+		path := filepath.Join(unitDir, templateName)
+		if err := os.WriteFile(path, []byte("[Service]\nExecStart=/bin/true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := effectiveBind(unitDir); got != defaultBind {
+			t.Fatalf("effectiveBind on an unparseable template = %q, want %q", got, defaultBind)
+		}
+	})
+}
+
 // TestNormalizeWorkingDirectory covers every WorkingDirectory= spelling a
 // hand-edited drop-in may use; each must normalise to the resolved project
 // root so the allocator reuses the instance's port instead of minting a new

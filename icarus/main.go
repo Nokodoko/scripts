@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 )
 
 const basePort = 7654
@@ -41,6 +42,26 @@ type options struct {
 	theme         string
 	list          bool
 	genBindDropIn bool
+
+	// Remote-dispatch (--remote-host): provision this project's
+	// icarus-serve on another host instead of locally. See remote.go.
+	remoteHost     string
+	remoteDir      string
+	remoteIcky     string
+	remoteMetaRoot string
+	remoteBind     string
+	rsyncExclude   stringList
+	remoteEnv      stringList
+}
+
+// stringList is a flag.Value collecting repeated occurrences of one flag,
+// in the order given, for --rsync-exclude and --remote-env.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
 }
 
 // paths collects the XDG-derived locations icky reads and writes.
@@ -93,6 +114,9 @@ EXAMPLES
   icky --bind 10.0.0.4 --gen-bind-dropin
                                         # write a template-level drop-in binding EVERY existing
                                         # instance to 10.0.0.4; prints the restart commands to run
+  icky --remote-host monty --remote-env XDG_STATE_HOME=/data/icarus/home/.local/state
+                                        # rsync this project to monty:/data/icarus/projects/<name>
+                                        # and run icky there over ssh instead of locally
 
 FILES
   ${XDG_STATE_HOME:-~/.local/state}/icky/ports.json                port ledger
@@ -119,8 +143,15 @@ func run(args []string) error {
 	flags.BoolVar(&o.noVimium, "no-vimium", false, "skip the Vimium-C exclusion rules for a newly allocated port")
 	flags.StringVar(&o.theme, "theme", "", "pin this instance's UI theme instead of picking the first unused one")
 	flags.BoolVar(&o.noTheme, "no-theme", false, "skip the theme assignment (keeps whatever the drop-in already sets)")
-	flags.StringVar(&o.bind, "bind", "", "bind address for the unit template's --addr (default: 127.0.0.1); must be an IP literal")
+	flags.StringVar(&o.bind, "bind", "", "bind address for the unit template's --addr (default: the existing template's own bind, else 127.0.0.1); must be an IP literal")
 	flags.BoolVar(&o.genBindDropIn, "gen-bind-dropin", false, "write a TEMPLATE-level drop-in pinning --addr <bind>:%i for every existing instance, then print the restart commands; requires --bind")
+	flags.StringVar(&o.remoteHost, "remote-host", "", "provision this project's icarus-serve on HOST instead of locally (rsyncs the project tree, then runs icky there over ssh)")
+	flags.StringVar(&o.remoteDir, "remote-dir", "", "remote parent directory project trees sync under (default: /data/icarus/projects)")
+	flags.StringVar(&o.remoteIcky, "remote-icky", "", "remote icky binary to invoke over ssh (default: \"icky\", resolved on the remote $PATH)")
+	flags.StringVar(&o.remoteMetaRoot, "remote-meta-root", "", "--meta-root to pass the remote icky (a path on the REMOTE host; local --meta-root is never sent across)")
+	flags.StringVar(&o.remoteBind, "remote-bind", "", "--bind to pass the remote icky; omitted by default so it derives its own default from its existing template")
+	flags.Var(&o.rsyncExclude, "rsync-exclude", "additional rsync --exclude pattern for --remote-host (repeatable; node_modules, __pycache__, .venv are always excluded)")
+	flags.Var(&o.remoteEnv, "remote-env", "KEY=VALUE exported before the remote icky runs, for --remote-host (repeatable), e.g. --remote-env XDG_STATE_HOME=/data/icarus/home/.local/state")
 	flags.Usage = usage(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -134,12 +165,10 @@ func run(args []string) error {
 	if o.genBindDropIn && o.bind == "" {
 		return fmt.Errorf("--gen-bind-dropin requires --bind <addr>")
 	}
-	bind := defaultBind
 	if o.bind != "" {
 		if err := validateBindAddr(o.bind); err != nil {
 			return fmt.Errorf("--bind %w", err)
 		}
-		bind = o.bind
 	}
 
 	p, err := resolvePaths()
@@ -150,7 +179,17 @@ func run(args []string) error {
 		return listLedger(os.Stdout, p)
 	}
 	if o.genBindDropIn {
-		return genBindDropIn(os.Stdout, p, bind, o)
+		return genBindDropIn(os.Stdout, p, o.bind, o)
+	}
+
+	// No --bind: match the address live instances already use (the
+	// template on disk), not a hardcoded loopback default — a brand-new
+	// host with no template yet still gets defaultBind, so a fresh
+	// install's template stays byte-identical to icky's original one
+	// (TestRenderTemplateUnit).
+	bind := o.bind
+	if bind == "" {
+		bind = effectiveBind(p.unitDir)
 	}
 	return bootstrap(os.Stdout, p, o, bind)
 }
@@ -204,6 +243,14 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 
 	ops := &fileOps{out: out, dryRun: o.dryRun}
 
+	if o.remoteHost != "" {
+		// Everything below belongs to the LOCAL ledger, units, symlink, and
+		// browser — none of which apply to a project being provisioned on
+		// another host. runRemote rsyncs root across and hands the rest to
+		// that host's own icky.
+		return runRemote(out, ops, o, root)
+	}
+
 	if !o.dryRun {
 		unlock, err := lockLedger(p)
 		if err != nil {
@@ -224,7 +271,13 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 		fmt.Fprintf(out, "icky: ledger %s missing; imported %d assignment(s) from %s\n", p.ledger, n, p.unitDir)
 	}
 
-	alloc, err := allocate(led, dropins, root, o.port, o.force)
+	// probeBind reflects what is ACTUALLY listening right now, before this
+	// run writes anything: the template already on disk, or defaultBind if
+	// none exists yet. allocate uses it so a port something else already
+	// holds — at whatever address it really binds — is never handed out
+	// again.
+	probeBind := effectiveBind(p.unitDir)
+	alloc, err := allocate(led, dropins, root, o.port, o.force, probeBind)
 	if err != nil {
 		return err
 	}
@@ -266,6 +319,12 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 	if led.setTheme(root, theme) {
 		changed = true
 	}
+	if e, ok := led.Projects[root]; ok && e.ParkedAt != nil {
+		fmt.Fprintf(out, "icky: un-parking %s (parked since %s)\n", root, e.ParkedAt.Format(time.RFC3339))
+	}
+	if led.clearParked(root) {
+		changed = true
+	}
 	if changed || !exists {
 		if err := ops.saveLedger(p.ledger, led); err != nil {
 			return err
@@ -274,7 +333,11 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 
 	if o.noEnable {
 		fmt.Fprintln(out, "icky: --no-enable: skipping daemon-reload, enable --now, and HTTP checks")
-	} else if err := activate(ops, port); err != nil {
+	} else if err := activate(ops, port, effectiveBind(p.unitDir)); err != nil {
+		// Re-read here rather than reusing probeBind: writeTemplate may have
+		// just changed the on-disk template (a fresh install, or --force
+		// over a different one), and the instance activate is about to
+		// enable comes up on whatever the template says NOW.
 		return err
 	}
 
@@ -300,8 +363,13 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 	return nil
 }
 
-// listLedger prints the ledger as a table, falling back to an in-memory
-// import of the systemd drop-ins when no ledger exists yet.
+// listLedger prints the ledger as a table. A live systemd drop-in whose
+// project is missing from the ledger is always folded in — not only when
+// the ledger file is absent — so a ledger written under a different
+// XDG_STATE_HOME than the one live instances actually use (the two-ledger
+// trap: a project's own HOME sees one file, the serve's HOME sees another)
+// never silently hides those rows from --list or leaves their ports to
+// collide with a fresh allocation.
 func listLedger(out io.Writer, p paths) error {
 	dropins, err := scanDropIns(p.unitDir, p.home)
 	if err != nil {
@@ -311,20 +379,40 @@ func listLedger(out io.Writer, p paths) error {
 	if err != nil {
 		return err
 	}
-	if !exists {
-		led.importDropIns(dropins, os.Stderr)
+	n := led.importDropIns(dropins, os.Stderr)
+	switch {
+	case !exists:
 		fmt.Fprintf(out, "icky: ledger %s missing; showing drop-in imports from %s (not persisted)\n", p.ledger, p.unitDir)
+	case n > 0:
+		fmt.Fprintf(out, "icky: ledger %s is missing %d instance(s) found in %s; showing them here (not persisted — run icky in each project to add it)\n", p.ledger, n, p.unitDir)
 	}
+	bind := effectiveBind(p.unitDir)
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "PORT\tPROJECT\tASSIGNED_AT\tSOURCE\tLISTENING\tUNIT")
+	fmt.Fprintln(tw, "PORT\tPROJECT\tASSIGNED_AT\tSOURCE\tSTATE\tLISTENING\tUNIT")
 	for _, root := range sortedRoots(led) {
 		e := led.Projects[root]
 		unit := fmt.Sprintf("icarus-serve@%d.service", e.Port)
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			e.Port, root, e.AssignedAt.Format("2006-01-02T15:04:05Z"), e.Source,
-			listeningCell(e.Port), unitState(true, unit))
+			stateCell(e, bind), listeningCell(bind, e.Port), unitState(true, unit))
 	}
 	return tw.Flush()
+}
+
+// stateCell renders a row's state: parked when parked_at is set, else
+// serving when bind:port is listening, else down.
+func stateCell(e entry, bind string) string {
+	if e.ParkedAt != nil {
+		return "parked"
+	}
+	lst, err := listening(bind, e.Port)
+	if err != nil {
+		return "error"
+	}
+	if lst {
+		return "serving"
+	}
+	return "down"
 }
 
 // genBindDropIn writes the TEMPLATE-level icarus-serve@.service.d/wg-bind.conf

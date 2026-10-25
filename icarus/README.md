@@ -5,19 +5,23 @@ loopback port (spec: `~/icarus_server.md`). Go stdlib; `go build -o icky .`; bin
 
 ## Usage
     icky                # resolve root, allocate port, write units, enable --now, verify
+                        # a parked project is un-parked: parked_at is cleared and the unit starts again
     icky --dry-run      # print every file/command; writes nothing (read-only probes only)
     icky --no-enable    # write files + ledger; skip systemctl and HTTP checks
     icky --port N       # pin a port (error if mapped to another project or listening)
     icky --dir PATH     # act on another project without cd
     icky --list         # print the ledger table
     icky --force        # overwrite differing unit files, remap a port, allow $HOME as root
-    icky --bind ADDR    # render the template's --addr as ADDR:%i instead of 127.0.0.1:%i
+    icky --bind ADDR    # render the template's --addr as ADDR:%i instead of the derived default
     icky --bind ADDR --gen-bind-dropin
                         # write a template-level drop-in binding EVERY existing instance to ADDR
     icky --meta-root DIR  # repo whose Projects/ receives this project's symlink
     icky --theme NAME     # pin this instance's UI theme
     icky --no-symlink / --no-vimium / --no-theme
                         # opt out of an individual init side-effect
+    icky --remote-host HOST
+                        # provision this project's icarus-serve on HOST instead of locally:
+                        # rsync the project tree across, then run icky there over ssh
 
 ## Project root
 Nearest ancestor with `.icarus/`, else `AGENTS.md`/`agents.md`, else `git rev-parse
@@ -27,8 +31,28 @@ Nearest ancestor with `.icarus/`, else `AGENTS.md`/`agents.md`, else `git rev-pa
 ## Ledger and port scheme
 `${XDG_STATE_HOME:-~/.local/state}/icky/ports.json` maps project root → port (and theme; flock on
 `ports.json.lock`, atomic temp+rename). Same project → same port; new project → max(known)+1,
-base 7654, skipping ports that already listen. A missing ledger is bootstrapped from existing
-`icarus-serve@<PORT>.service.d/*.conf` drop-ins whose WorkingDirectory exists (stale: warn+skip).
+base 7654, skipping ports that already listen (probed at the address the live template actually
+binds — see "Bind address" below — never a hardcoded loopback). A missing ledger is bootstrapped
+from existing `icarus-serve@<PORT>.service.d/*.conf` drop-ins whose WorkingDirectory exists (stale:
+warn+skip).
+
+**The two-ledger trap.** `ports.json`'s path follows `$XDG_STATE_HOME`/`$HOME` at invocation time,
+not the systemd unit's own `HOME=` (a per-instance or template-level drop-in can give the *serve
+process* a different `HOME` than whatever interactive shell ran `icky`). Running `icky`/`icky
+--list` under two different effective `$HOME`s produces two separate ledger files, each seeing
+only the rows it wrote — the symptom is `--list` showing far fewer rows than there are live
+`icarus-serve@<PORT>` units, with no indication why. `icky --list` now always folds every live
+drop-in whose project is missing from the loaded ledger into the table it prints (not only when
+the ledger file is entirely absent), so every row backed by a real unit shows up regardless of
+which ledger file happened to load — with a notice naming how many it found and that they are not
+persisted. Running any non-`--list` `icky` invocation under the SAME `$XDG_STATE_HOME` the serves
+use is still what persists them; `--list` only fixes what you can *see*. Point `--list` and any
+real run at the serve's own state directory with `XDG_STATE_HOME=<serve's state dir> icky --list`.
+
+A row may also carry `parked_at` (RFC 3339), written by `icarus project stop` to mark the project
+as stood down: the unit is disabled, but the row, the `Projects/` symlink, the instance drop-in,
+and the theme all stay. Re-running `icky` in the project (or `icarus project start`) clears the
+stamp and brings the instance back on its original port.
 
 ## Files written
 `${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service` (template) and
@@ -107,15 +131,25 @@ Every instance gets its own palette, so a browser tab identifies the project. Ro
   hand is left alone. `--no-theme` keeps whatever the drop-in already sets.
 
 ## Bind address (`--bind`, `--gen-bind-dropin`)
-By default icky renders `ExecStart=/usr/local/bin/icarus serve --addr 127.0.0.1:%i` — every
-instance is loopback-only. This is the **default-loopback guarantee**: run icky with no `--bind`
-and the rendered template is byte-for-byte what it always was (locked by a golden test,
+On a host with no template yet, icky renders `ExecStart=/usr/local/bin/icarus serve --addr
+127.0.0.1:%i` — loopback-only. This is the **default-loopback guarantee**: a fresh install with no
+`--bind` renders byte-for-byte what icky always rendered (locked by a golden test,
 `TestRenderTemplateUnit`, in `systemd_test.go`).
 
+On a host that already HAS a template (every instance there, since the template is shared by every
+`%i`), no-`--bind` instead matches what is already live: icky reads the existing
+`icarus-serve@.service`'s own `--addr HOST:%i` and uses `HOST` as the default (`effectiveBind` in
+`systemd.go`). This is derived from the file on disk, never a hardcoded per-host table — a host
+whose template already binds `10.0.0.1` keeps binding `10.0.0.1` without anyone having to remember
+to pass `--bind` on every subsequent project's first run. Every probe that asks "is this port
+already serving" — `--list`'s LISTENING/STATE columns, the port allocator, the post-activation HTTP
+check — asks at this SAME derived address, not loopback, so a unit bound to a WireGuard address is
+never misreported as down.
+
 - `icky --bind ADDR` validates `ADDR` as an IP literal (`net.ParseIP`) and renders the template's
-  `--addr` as `ADDR:%i`. This only affects the template file icky (re-)writes — a brand-new
-  install, or an existing template overwritten with `--force`. It does **not** touch instances
-  whose template is already on disk and unchanged.
+  `--addr` as `ADDR:%i`, overriding the derived default. This only affects the template file icky
+  (re-)writes — a brand-new install, or an existing template overwritten with `--force`. It does
+  **not** touch instances whose template is already on disk and unchanged.
 - `icky --bind ADDR --gen-bind-dropin` is the generator for **existing** instances: it writes a
   TEMPLATE-level drop-in at `icarus-serve@.service.d/wg-bind.conf` (note: no port digits in the
   dir name — this applies to every `%i`, unlike an instance-level
@@ -142,6 +176,50 @@ and the rendered template is byte-for-byte what it always was (locked by a golde
     the literal `/usr/local/bin/icarus`, not a home-relative path) — `%h` is unsupported in this
     drop-in context on this host.
 
+## Remote dispatch (`--remote-host`)
+`cd` into a project on one host and provision its `icarus-serve` instance on ANOTHER host — the
+icarus_gateway shape, where a developer's workstation (e.g. lewis) drives the primary serve host
+(e.g. monty) over the mesh. Local mode (no `--remote-host`) is completely unchanged by this: every
+flag below is additive and the local ledger/unit/symlink/Vimium-C path never runs for a
+`--remote-host` invocation.
+
+    icky --remote-host monty
+                           # rsync this project to <remote-dir>/<basename>, then run icky there over ssh
+    icky --remote-host monty --remote-dir /data/icarus/projects
+                           # (default shown) the remote parent directory project trees sync under
+    icky --remote-host monty --remote-icky /data/icarus/home/.local/bin/icky
+                           # remote icky binary to invoke (default: "icky" on the remote $PATH)
+    icky --remote-host monty --remote-env XDG_STATE_HOME=/data/icarus/home/.local/state
+                           # KEY=VALUE exported before the remote icky runs (repeatable)
+    icky --remote-host monty --remote-meta-root /home/n0ko/Programs/ai/icarus
+                           # --meta-root to pass the remote icky (a REMOTE path; local --meta-root
+                           # is never sent across, since it names a local filesystem location)
+    icky --remote-host monty --remote-bind 10.0.0.1
+                           # --bind to pass the remote icky; omit it (the default) and the remote
+                           # icky derives its own bind from ITS OWN existing template — this host
+                           # never has to know or guess another host's bind address
+    icky --remote-host monty --rsync-exclude '*.log'
+                           # additional rsync --exclude (repeatable; node_modules, __pycache__,
+                           # .venv are always excluded, matching the gateway cutover's own sync)
+
+What happens, in order:
+1. The project root is resolved locally, exactly as in local mode.
+2. `rsync -a --delete <excludes> <root> <remote-host>:<remote-dir>/` pushes the tree (source
+   without a trailing slash, so the directory itself lands under `<remote-dir>`, not just its
+   contents).
+3. `ssh <remote-host> -- sh -c '<env...> <remote-icky> --dir <remote-dir>/<name> ...'` runs icky
+   there with the translated flags (`--port`, `--theme`, `--no-theme`, `--force`, `--no-enable`,
+   `--no-symlink`, `--dry-run` pass straight through; `--no-vimium` is always added, since
+   Vimium-C lives in a browser on THIS host, never the remote one).
+4. The REMOTE icky does everything local mode does there: ledger, units, activation, Projects/
+   symlink, theme. This host's `--dry-run` narrates both commands and runs neither — `--remote-host`
+   obeys the same dry-run contract as every other side-effect.
+
+Vimium-C exclusion rules are not applied automatically in `--remote-host` mode (there is no local
+port to match against a remote bind address yet); add them by hand if your browser reaches the
+remote instance directly. `--list` is always local — check a remote host's ledger with
+`ssh <remote-host> icky --list` (or the right `XDG_STATE_HOME`, see "The two-ledger trap" above).
+
 ## Deviations from the spec (deliberate)
 - `Restart=always` + `RestartSec=3` instead of `on-failure`: the Ctrl-K Shift-R restart tail
   relies on restart after a clean exit.
@@ -152,3 +230,6 @@ and the rendered template is byte-for-byte what it always was (locked by a golde
 - Port listening but user unit inactive (e.g. the SYSTEM unit `icarus-serve.service` on 7654):
   icky prints a notice and skips activation; hand over with `sudo systemctl disable --now icarus-serve && icky`.
 - Without linger, user units stop at logout: `loginctl enable-linger $USER` (advised, not run).
+- icky never reads or writes `settings.json` (the icarus harness's own config, including
+  `web.serve.trusted_peer_cidrs`) on any host, local or remote — that stays a host-wide setting
+  the harness owns, never a per-project bootstrapper concern.

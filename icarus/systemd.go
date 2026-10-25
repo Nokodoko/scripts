@@ -63,6 +63,40 @@ func validateBindAddr(addr string) error {
 	return nil
 }
 
+// templateAddrRE extracts the --addr HOST from a rendered
+// icarus-serve@.service template's ExecStart= line.
+var templateAddrRE = regexp.MustCompile(`--addr\s+(\S+):%i`)
+
+// templateBind reads the bind host the on-disk template currently renders.
+// It returns "" when the template is absent, unreadable, or not in the
+// shape icky renders — a hand-edited template is left alone, including for
+// this read: icky never infers a bind address that is not spelled out as
+// "--addr HOST:%i".
+func templateBind(unitDir string) string {
+	data, err := os.ReadFile(filepath.Join(unitDir, templateName))
+	if err != nil {
+		return ""
+	}
+	m := templateAddrRE.FindSubmatch(data)
+	if m == nil {
+		return ""
+	}
+	return string(m[1])
+}
+
+// effectiveBind is the address live instances are actually reachable on
+// right now: the existing template's --addr host, or defaultBind when no
+// template exists yet (so a fresh install still renders byte-identical to
+// icky's original hardcoded template). Every probe (listening, httpProbe,
+// --list) and the no-flag --bind default share this one source of truth
+// instead of each hardcoding loopback or a per-host table.
+func effectiveBind(unitDir string) string {
+	if b := templateBind(unitDir); b != "" {
+		return b
+	}
+	return defaultBind
+}
+
 // bindDropInContent renders the [Service] fragment that resets ExecStart=
 // and re-issues it with the given bind address, for the TEMPLATE-level drop-in
 // (icarus-serve@.service.d/, applies to every %i instance).
@@ -535,8 +569,10 @@ func writeDropIn(ops *fileOps, unitDir string, port int, root, home, theme strin
 
 // activate reloads the user manager, enables the instance, and verifies it.
 // If the port is already held by something other than the user unit, it
-// prints a notice and returns nil without touching systemd.
-func activate(ops *fileOps, port int) error {
+// prints a notice and returns nil without touching systemd. bind is the
+// address the unit actually listens on (effectiveBind) — never hardcoded
+// loopback, so a WireGuard-bound instance is probed where it really answers.
+func activate(ops *fileOps, port int, bind string) error {
 	unit := fmt.Sprintf("icarus-serve@%d.service", port)
 	me := currentUser()
 	if l := lingerStatus(me); l != "" && l != "yes" {
@@ -546,12 +582,12 @@ func activate(ops *fileOps, port int) error {
 		fmt.Fprintf(os.Stderr, "icky: warning: %s not found; the unit's ExecStart will fail until icarus is installed\n", icarusBin)
 	}
 
-	lst, err := listening(port)
+	lst, err := listening(bind, port)
 	if err != nil {
 		return err
 	}
 	if lst && unitState(true, unit) != "active" {
-		fmt.Fprintf(ops.out, "icky: notice: 127.0.0.1:%d is already listening but %s is not active.\n", port, unit)
+		fmt.Fprintf(ops.out, "icky: notice: %s is already listening but %s is not active.\n", net.JoinHostPort(bind, strconv.Itoa(port)), unit)
 		if unitState(false, systemUnit) == "active" {
 			fmt.Fprintf(ops.out, "icky: notice: the SYSTEM unit %s holds it. To hand the port to the user unit: sudo systemctl disable --now icarus-serve && icky\n", systemUnit)
 		} else {
@@ -568,7 +604,7 @@ func activate(ops *fileOps, port int) error {
 		return err
 	}
 	if ops.dryRun {
-		fmt.Fprintf(ops.out, "[dry-run] would check: systemctl --user is-active %s; GET http://127.0.0.1:%d/\n", unit, port)
+		fmt.Fprintf(ops.out, "[dry-run] would check: systemctl --user is-active %s; GET http://%s/\n", unit, net.JoinHostPort(bind, strconv.Itoa(port)))
 		return nil
 	}
 	state := unitState(true, unit)
@@ -576,7 +612,7 @@ func activate(ops *fileOps, port int) error {
 	if state != "active" {
 		return fmt.Errorf("%s is %s (see: journalctl --user -u %s -n 50)", unit, state, unit)
 	}
-	httpProbe(ops.out, port)
+	httpProbe(ops.out, bind, port)
 	return nil
 }
 
@@ -609,10 +645,11 @@ func currentUser() string {
 	return os.Getenv("USER")
 }
 
-// httpProbe GETs the server root with retries for up to httpProbeWait and
-// reports the outcome; it never fails the run.
-func httpProbe(out io.Writer, port int) {
-	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
+// httpProbe GETs the server root at bind with retries for up to
+// httpProbeWait and reports the outcome; it never fails the run. bind is
+// the address the unit actually listens on (effectiveBind).
+func httpProbe(out io.Writer, bind string, port int) {
+	url := fmt.Sprintf("http://%s/", net.JoinHostPort(bind, strconv.Itoa(port)))
 	client := &http.Client{Timeout: 1500 * time.Millisecond}
 	deadline := time.Now().Add(httpProbeWait)
 	for {

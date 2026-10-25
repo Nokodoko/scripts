@@ -15,14 +15,15 @@ import (
 	"time"
 )
 
-// entry is one ledger row: a project root's port assignment. Theme is
-// additive — a row written before themes existed simply has none, and older
-// readers ignore the field.
+// entry is one ledger row: a project root's port assignment. Theme and
+// ParkedAt are additive — a row written before they existed simply lacks
+// them, and older readers ignore the fields.
 type entry struct {
-	Port       int       `json:"port"`
-	AssignedAt time.Time `json:"assigned_at"`
-	Source     string    `json:"source,omitempty"` // "icky" or "import"
-	Theme      string    `json:"theme,omitempty"`
+	Port       int        `json:"port"`
+	AssignedAt time.Time  `json:"assigned_at"`
+	Source     string     `json:"source,omitempty"` // "icky" or "import"
+	Theme      string     `json:"theme,omitempty"`
+	ParkedAt   *time.Time `json:"parked_at,omitempty"`
 }
 
 // ledger maps absolute, symlink-resolved project roots to ports.
@@ -117,14 +118,26 @@ func (l *ledger) save(path string) error {
 }
 
 // assign records root -> port and reports whether the ledger changed. A
-// remap keeps the project's theme: the palette identifies the project, not
-// the port.
+// remap keeps the project's theme and parked_at: the palette identifies the
+// project, not the port, and parking is a property of the project.
 func (l *ledger) assign(root string, port int) bool {
 	prev, had := l.Projects[root]
 	if had && prev.Port == port {
 		return false
 	}
-	l.Projects[root] = entry{Port: port, AssignedAt: time.Now().UTC(), Source: "icky", Theme: prev.Theme}
+	l.Projects[root] = entry{Port: port, AssignedAt: time.Now().UTC(), Source: "icky", Theme: prev.Theme, ParkedAt: prev.ParkedAt}
+	return true
+}
+
+// clearParked removes root's parked_at stamp and reports whether one was
+// removed. A root with no row, or a row that is not parked, is a no-op.
+func (l *ledger) clearParked(root string) bool {
+	e, ok := l.Projects[root]
+	if !ok || e.ParkedAt == nil {
+		return false
+	}
+	e.ParkedAt = nil
+	l.Projects[root] = e
 	return true
 }
 
@@ -187,7 +200,10 @@ type allocation struct {
 // allocate picks the port for root. Same project reuses its port; an
 // explicit --port must not belong to another project or be listening; a
 // new project gets max(known)+1 (min basePort), skipping listening ports.
-func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, force bool) (allocation, error) {
+// bind is the address live instances actually use (effectiveBind) — the
+// listening probes below check THAT address, not a hardcoded loopback, so a
+// port already held by a WireGuard-bound instance is never handed out twice.
+func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, force bool, bind string) (allocation, error) {
 	known := knownPorts(l, dropins)
 	cur, has := l.Projects[root]
 	fail := func(err error) (allocation, error) { return allocation{}, err }
@@ -202,7 +218,7 @@ func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, forc
 		if has && !force {
 			return fail(fmt.Errorf("project is already mapped to port %d; pass --force to remap to %d", cur.Port, explicit))
 		}
-		lst, err := listening(explicit)
+		lst, err := listening(bind, explicit)
 		if err != nil {
 			return fail(err)
 		}
@@ -234,7 +250,7 @@ func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, forc
 	}
 	for tries := 0; tries < 512 && next <= 65535; tries++ {
 		if _, taken := known[next]; !taken {
-			lst, err := listening(next)
+			lst, err := listening(bind, next)
 			if err != nil {
 				return fail(err)
 			}
@@ -247,25 +263,28 @@ func allocate(l *ledger, dropins map[int]dropIn, root string, explicit int, forc
 	return fail(fmt.Errorf("no free port found above %d", basePort))
 }
 
-// listening reports whether 127.0.0.1:port already has a listener, by
+// listening reports whether bind:port already has a listener, by
 // attempting a bind and releasing it. Only EADDRINUSE means "listening";
 // any other bind failure (EACCES, ENFILE, ...) is returned as an error so
 // callers surface it instead of misreporting or walking the port space.
-func listening(port int) (bool, error) {
-	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+// bind is the address live instances actually use (effectiveBind): probing
+// loopback for a unit bound to a WireGuard address always misreports it as
+// down, and vice versa.
+func listening(bind string, port int) (bool, error) {
+	l, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(port)))
 	if err != nil {
 		if errors.Is(err, syscall.EADDRINUSE) {
 			return true, nil
 		}
-		return false, fmt.Errorf("probe 127.0.0.1:%d: %w", port, err)
+		return false, fmt.Errorf("probe %s: %w", net.JoinHostPort(bind, strconv.Itoa(port)), err)
 	}
 	_ = l.Close()
 	return false, nil
 }
 
 // listeningCell renders listening() for the --list table.
-func listeningCell(port int) string {
-	lst, err := listening(port)
+func listeningCell(bind string, port int) string {
+	lst, err := listening(bind, port)
 	if err != nil {
 		return "error"
 	}
