@@ -5,13 +5,14 @@
 // icarus-serve@.service template plus a per-instance WorkingDirectory
 // drop-in, and enables icarus-serve@<PORT>.service.
 //
-// Registration then runs three side-effects, each with an opt-out: the
+// Registration then runs four side-effects, each with an opt-out: the
 // project is linked into the meta root's Projects/ view, Vimium-C gets
-// exclusion rules for the new port, and the instance is assigned a UI theme
-// no other instance is wearing. None of them can fail an init whose unit and
-// ledger work already succeeded — an operational failure is narrated as a
-// notice. Usage errors (an unusable --meta-root) are validated up front,
-// before anything is written.
+// exclusion rules for the new port, the instance is assigned a UI theme no
+// other instance is wearing, and the icarus binary's builtin skills are
+// seeded into the project's memory rules.md. None of them can fail an init
+// whose unit and ledger work already succeeded — an operational failure is
+// narrated as a notice. Usage errors (an unusable --meta-root) are validated
+// up front, before anything is written.
 package main
 
 import (
@@ -29,19 +30,21 @@ import (
 const basePort = 7654
 
 type options struct {
-	dir           string
-	port          int
-	bind          string
-	metaRoot      string
-	dryRun        bool
-	force         bool
-	noEnable      bool
-	noSymlink     bool
-	noVimium      bool
-	noTheme       bool
-	theme         string
-	list          bool
-	genBindDropIn bool
+	dir            string
+	port           int
+	bind           string
+	metaRoot       string
+	dryRun         bool
+	force          bool
+	noEnable       bool
+	noSymlink      bool
+	noVimium       bool
+	noTheme        bool
+	noSkillsNote   bool
+	skillsNoteOnly bool
+	theme          string
+	list           bool
+	genBindDropIn  bool
 
 	// Remote-dispatch (--remote-host, or $ICKY_REMOTE_HOST): provision this
 	// project's icarus-serve on another host instead of locally. See
@@ -114,6 +117,7 @@ EXAMPLES
   icky --dir ~/Programs/ai/other       # act on another project without cd
   icky --list                          # print the port ledger
   icky --no-symlink                    # skip the <meta-root>/Projects/ symlink side-effect
+  icky --skills-note --dir /data/icarus/projects/petra   # seed only the builtin-skills note
   icky --theme nord                    # pin this instance's UI theme
   icky --no-vimium --no-theme          # port + units + symlink only
   icky --meta-root ~/Programs/ai/icarus
@@ -146,6 +150,7 @@ FILES
   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service.d/wg-bind.conf
                                         # written only by --gen-bind-dropin; applies to every %i
   <meta-root>/Projects/<name>            # symlink to this project root (--no-symlink to skip)
+  <project-root>/.icarus/memory/rules.md  # builtin-skills note seeded here (--no-skills-note to skip)
 `)
 	}
 }
@@ -164,6 +169,8 @@ func run(args []string) error {
 	flags.BoolVar(&o.noVimium, "no-vimium", false, "skip the Vimium-C exclusion rules for a newly allocated port")
 	flags.StringVar(&o.theme, "theme", "", "pin this instance's UI theme instead of picking the first unused one")
 	flags.BoolVar(&o.noTheme, "no-theme", false, "skip the theme assignment (keeps whatever the drop-in already sets)")
+	flags.BoolVar(&o.noSkillsNote, "no-skills-note", false, "skip seeding the builtin-skills note into <root>/.icarus/memory/rules.md")
+	flags.BoolVar(&o.skillsNoteOnly, "skills-note", false, "only seed the builtin-skills note into the resolved project root, then exit; no ledger, units or systemctl; cannot be combined with --remote-host or --no-skills-note")
 	flags.StringVar(&o.bind, "bind", "", "bind address for the unit template's --addr (default: the existing template's own bind, else 127.0.0.1); must be an IP literal")
 	flags.BoolVar(&o.genBindDropIn, "gen-bind-dropin", false, "write a TEMPLATE-level drop-in pinning --addr <bind>:%i for every existing instance, then print the restart commands; requires --bind")
 	flags.StringVar(&o.remoteHost, "remote-host", "", "provision this project's icarus-serve on HOST instead of locally (rsyncs the project tree, then runs icky there over ssh)")
@@ -198,6 +205,20 @@ func run(args []string) error {
 		return err
 	}
 
+	// --skills-note is a standalone mode: it resolves the project root, seeds
+	// the note and stops, before resolvePaths (which may shell out to derive
+	// XDG_STATE_HOME), before the ledger lock, the unit files and any
+	// systemctl, so one project's memory can be refreshed with no effect on
+	// port allocation.
+	if o.skillsNoteOnly {
+		root, err := projectRoot(os.Stdout, o, paths{})
+		if err != nil {
+			return err
+		}
+		seedSkillsNote(&fileOps{out: os.Stdout, dryRun: o.dryRun}, root)
+		return nil
+	}
+
 	p, err := resolvePaths(os.Stdout)
 	if err != nil {
 		return err
@@ -221,6 +242,30 @@ func run(args []string) error {
 	return bootstrap(os.Stdout, p, o, bind)
 }
 
+// projectRoot resolves the project root icky acts on, honouring --dir (cwd
+// when unset) and refusing $HOME as a root unless --force was passed, and
+// narrates the result to out. It is shared by bootstrap and the --skills-note
+// mode so both name the resolved root in the same words.
+func projectRoot(out io.Writer, o options, p paths) (string, error) {
+	start := o.dir
+	if start == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("getwd: %w", err)
+		}
+		start = wd
+	}
+	root, how, err := resolveRoot(start, p.home)
+	if err != nil {
+		return "", err
+	}
+	if root == p.home && !o.force {
+		return "", fmt.Errorf("refusing to use $HOME (%s) as project root; cd into a project or pass --force", root)
+	}
+	fmt.Fprintf(out, "icky: project root %s (via %s)\n", root, how)
+	return root, nil
+}
+
 // applyRemoteDefaults resolves --local / --remote-host / $ICKY_REMOTE_HOST
 // into o.remoteHost, and validates --sync/--delete. getenv is injected
 // (os.Getenv in production) so a test covers the $ICKY_REMOTE_HOST default
@@ -237,6 +282,16 @@ func applyRemoteDefaults(o *options, getenv func(string) string) error {
 	}
 	if !o.local && o.remoteHost == "" {
 		o.remoteHost = getenv("ICKY_REMOTE_HOST")
+	}
+	// Checked after the $ICKY_REMOTE_HOST default resolves: --skills-note is a
+	// purely local memory edit with no remote counterpart, so a host that
+	// exports ICKY_REMOTE_HOST in its shell init must not have it silently
+	// preferred over the note the operator just asked for.
+	if o.skillsNoteOnly && o.remoteHost != "" {
+		return fmt.Errorf("--skills-note cannot be combined with --remote-host (or $ICKY_REMOTE_HOST)")
+	}
+	if o.skillsNoteOnly && o.noSkillsNote {
+		return fmt.Errorf("--skills-note cannot be combined with --no-skills-note")
 	}
 	if o.syncDelete && !o.sync {
 		return fmt.Errorf("--delete requires --sync")
@@ -296,22 +351,10 @@ func resolvePaths(out io.Writer) (paths, error) {
 // unit files, persist the ledger, activate. bind is the --addr host the
 // rendered template uses ("127.0.0.1" unless --bind was passed).
 func bootstrap(out io.Writer, p paths, o options, bind string) error {
-	start := o.dir
-	if start == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			return fmt.Errorf("getwd: %w", err)
-		}
-		start = wd
-	}
-	root, how, err := resolveRoot(start, p.home)
+	root, err := projectRoot(out, o, p)
 	if err != nil {
 		return err
 	}
-	if root == p.home && !o.force {
-		return fmt.Errorf("refusing to use $HOME (%s) as project root; cd into a project or pass --force", root)
-	}
-	fmt.Fprintf(out, "icky: project root %s (via %s)\n", root, how)
 
 	ops := &fileOps{out: out, dryRun: o.dryRun}
 
@@ -417,6 +460,12 @@ func bootstrap(out io.Writer, p paths, o options, bind string) error {
 		fmt.Fprintln(out, "icky: --no-symlink: skipping the Projects/ symlink")
 	} else {
 		symlinkProject(ops, metaRoot, metaHow, root, port, o.force)
+	}
+
+	if o.noSkillsNote {
+		fmt.Fprintln(out, "icky: --no-skills-note: skipping the builtin-skills note")
+	} else {
+		seedSkillsNote(ops, root)
 	}
 
 	switch {

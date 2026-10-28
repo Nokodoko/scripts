@@ -17,8 +17,9 @@ loopback port (spec: `~/icarus_server.md`). Go stdlib; `go build -o icky .`; bin
                         # write a template-level drop-in binding EVERY existing instance to ADDR
     icky --meta-root DIR  # repo whose Projects/ receives this project's symlink
     icky --theme NAME     # pin this instance's UI theme
-    icky --no-symlink / --no-vimium / --no-theme
+    icky --no-symlink / --no-vimium / --no-theme / --no-skills-note
                         # opt out of an individual init side-effect
+    icky --skills-note  # ONLY seed the builtin-skills note into the resolved root, then exit
     icky --remote-host HOST
                         # provision this project's icarus-serve on HOST instead of locally:
                         # rsync the project tree across (first time only), then run icky there over ssh
@@ -80,12 +81,12 @@ Existing-but-different: template → warn and keep, drop-in → error; `--force`
 Also `<meta-root>/Projects/<name>` (a symlink; see Init side-effects).
 
 ## Init side-effects
-After the port is assigned and the instance activated, `icky` runs three side-effects. Each is
+After the port is assigned and the instance activated, `icky` runs four side-effects. Each is
 narrated on stdout and each has an opt-out. None of them can fail an init whose unit and ledger
 work already succeeded: a side-effect that cannot complete — an unwritable meta root, a browser
 that is not running, an instance that will not answer — prints a notice and the run still exits 0.
 The one exception is a *usage* error: an unusable `--meta-root` (missing, or not a directory) is
-validated up front and aborts before anything at all is written. `--dry-run` narrates all three and
+validated up front and aborts before anything at all is written. `--dry-run` narrates all four and
 writes nothing (read-only probes only).
 
 ### 1. `Projects/` symlink (`--meta-root`, `--no-symlink`)
@@ -147,6 +148,24 @@ Every instance gets its own palette, so a browser tab identifies the project. Ro
   honours over `[ui].theme`. The **template** unit is untouched.
 - A drop-in of `icky`'s own shape is refreshed in place when the theme changes; one you extended by
   hand is left alone. `--no-theme` keeps whatever the drop-in already sets.
+
+### 4. Builtin skills note (`--no-skills-note`, `--skills-note`)
+The icarus binary ships skills (currently `/em` and `/browse`), so every project serve already
+*offers* them — but what a project knows comes from its `rules.md`, so `icky` seeds a short note
+naming them into `<root>/.icarus/memory/rules.md`.
+
+- A missing `rules.md` is created as `## RULES` + the note. An existing one gets the note appended
+  **at the tail**: memory files are append-only and `icky` never rewrites bytes it did not write.
+  Because icarus budgets context from the head of the file, a very long `rules.md` may push the
+  note past the fold.
+- **Idempotent on the marker** `<!-- icky:builtin-skills v1 -->` on a line of its own: a file
+  already carrying it is left byte-identical and the run says `skills note already in <path>`. A
+  file that merely quotes the marker inside other text is not considered seeded and still gets it.
+- Like the other side-effects it cannot fail an init — any error is `notice: skills note skipped`.
+- `--skills-note` is a standalone mode: it resolves the project root, seeds the note, and exits
+  before the ledger, the unit files and any `systemctl` (it never resolves the XDG paths at all),
+  so one project's memory can be refreshed on its own. Combining it with `--remote-host` /
+  `$ICKY_REMOTE_HOST`, or with `--no-skills-note`, is a usage error.
 
 ## Bind address (`--bind`, `--gen-bind-dropin`)
 On a host with no template yet, icky renders `ExecStart=/usr/local/bin/icarus serve --addr

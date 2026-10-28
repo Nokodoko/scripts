@@ -35,6 +35,9 @@ func TestApplyRemoteDefaults(t *testing.T) {
 		{name: "--delete without --sync is an error", o: options{remoteHost: "monty", syncDelete: true}, wantErrHas: "--delete requires --sync"},
 		{name: "--sync without a remote host is an error", o: options{sync: true}, wantErrHas: "--sync requires --remote-host"},
 		{name: "--sync with env-derived remote host is fine", o: options{sync: true}, env: "monty", wantHost: "monty"},
+		{name: "--skills-note with --no-skills-note is an error", o: options{skillsNoteOnly: true, noSkillsNote: true}, wantErrHas: "--no-skills-note"},
+		{name: "--skills-note with --remote-host is an error", o: options{skillsNoteOnly: true, remoteHost: "monty"}, wantErrHas: "--skills-note"},
+		{name: "--skills-note with env-derived remote host is an error", o: options{skillsNoteOnly: true}, env: "monty", wantErrHas: "--skills-note"},
 	}
 
 	t.Log("Given icky's --local / --remote-host / $ICKY_REMOTE_HOST / --sync defaulting rules.")

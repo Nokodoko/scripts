@@ -206,6 +206,32 @@ func (f *fileOps) write(path, content string) error {
 	return nil
 }
 
+// appendFile adds content to the end of an existing file without touching the
+// bytes already in it — the write shape for append-only files such as a
+// project's memory rules.md. It does not create the file. There is no partial
+// write to clean up if the write fails, because the handle is an *os.File
+// opened for append: the bytes either reach the file or the open/write itself
+// failed.
+func (f *fileOps) appendFile(path, content string) error {
+	if f.dryRun {
+		fmt.Fprintf(f.out, "[dry-run] would append to %s:\n%s", path, indent(content))
+		return nil
+	}
+	h, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("append %s: %w", path, err)
+	}
+	if _, err := h.WriteString(content); err != nil {
+		h.Close()
+		return fmt.Errorf("append %s: %w", path, err)
+	}
+	if err := h.Close(); err != nil {
+		return fmt.Errorf("append %s: %w", path, err)
+	}
+	fmt.Fprintf(f.out, "icky: appended to %s\n", path)
+	return nil
+}
+
 // mkdirAll creates dir (and parents); in dry-run it narrates only when the
 // directory is actually missing, so an existing tree stays silent.
 func (f *fileOps) mkdirAll(dir string) error {
