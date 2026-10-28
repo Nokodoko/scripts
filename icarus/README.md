@@ -56,6 +56,17 @@ persisted. Running any non-`--list` `icky` invocation under the SAME `$XDG_STATE
 use is still what persists them; `--list` only fixes what you can *see*. Point `--list` and any
 real run at the serve's own state directory with `XDG_STATE_HOME=<serve's state dir> icky --list`.
 
+**Local derivation (2026-10-28).** When `$XDG_STATE_HOME` is unset, `icky` no longer falls straight
+to `~/.local/state`: it first asks the host's own `icarus-gateway.service` for the `XDG_STATE_HOME`
+it runs under (`systemctl --user show icarus-gateway.service -p Environment --value`) and uses
+that — the same derivation remote dispatch already did over ssh, now applied to a plain local run.
+This is what makes a bare `icky` in a project directory on monty (shell `HOME=/home/n0ko`, serves
+under `HOME=/data/icarus/home`) land in the ledger the gateway's `Ctrl-K Shift-I` picker reads.
+The run narrates it (`icky: derived XDG_STATE_HOME=… from icarus-gateway.service's own
+environment`). An explicit `$XDG_STATE_HOME` still wins; a host with no `icarus-gateway.service`
+keeps the login default. Only the ledger moves — the unit directory still follows the login
+`$XDG_CONFIG_HOME`, because that is where `systemctl --user` loads units from.
+
 A row may also carry `parked_at` (RFC 3339), written by `icarus project stop` to mark the project
 as stood down: the unit is disabled, but the row, the `Projects/` symlink, the instance drop-in,
 and the theme all stay. Re-running `icky` in the project (or `icarus project start`) clears the

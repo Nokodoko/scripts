@@ -62,6 +62,77 @@ func TestApplyRemoteDefaults(t *testing.T) {
 	}
 }
 
+// TestResolvePathsDerivesStateHome covers the local half of the two-ledger
+// trap: on a host whose icarus-gateway.service runs under its own
+// XDG_STATE_HOME, a plain `icky` in the operator's shell (where the variable
+// is unset) must write the ledger the serves actually read, not the login
+// default. An explicit XDG_STATE_HOME must still win, and a host with no
+// gateway unit must keep the login default. The unit directory must follow
+// the login XDG_CONFIG_HOME in every case.
+func TestResolvePathsDerivesStateHome(t *testing.T) {
+	origDerive := deriveLocalStateHome
+	t.Cleanup(func() { deriveLocalStateHome = origDerive })
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "cfg"))
+
+	tt := []struct {
+		name       string
+		envState   string
+		derived    string
+		wantLedger string
+		wantNotice bool
+	}{
+		{name: "unset env, gateway derives", envState: "", derived: "/srv/gw/state", wantLedger: "/srv/gw/state/icky/ports.json", wantNotice: true},
+		{name: "explicit env wins over gateway", envState: "/srv/explicit", derived: "/srv/gw/state", wantLedger: "/srv/explicit/icky/ports.json"},
+		{name: "no gateway: login default", envState: "", derived: "", wantLedger: filepath.Join(home, ".local", "state", "icky", "ports.json")},
+	}
+
+	t.Log("Given a host whose serves may run under a different XDG_STATE_HOME than the shell.")
+	for i, test := range tt {
+		t.Logf("\tTest %d:\tWhen %s", i, test.name)
+		{
+			t.Setenv("XDG_STATE_HOME", test.envState)
+			called := false
+			deriveLocalStateHome = func() string { called = true; return test.derived }
+			var out bytes.Buffer
+			p, err := resolvePaths(&out)
+			if err != nil {
+				t.Fatalf("\t%s\tTest %d:\tresolvePaths: %v", failed, i, err)
+			}
+			if p.ledger != test.wantLedger {
+				t.Fatalf("\t%s\tTest %d:\tledger = %q, want %q", failed, i, p.ledger, test.wantLedger)
+			}
+			if test.envState != "" && called {
+				t.Fatalf("\t%s\tTest %d:\tderiveLocalStateHome ran despite an explicit XDG_STATE_HOME", failed, i)
+			}
+			if got := strings.Contains(out.String(), "derived XDG_STATE_HOME="); got != test.wantNotice {
+				t.Fatalf("\t%s\tTest %d:\tnotice printed = %v, want %v:\n%s", failed, i, got, test.wantNotice, out.String())
+			}
+			if want := filepath.Join(home, "cfg", "systemd", "user"); p.unitDir != want {
+				t.Fatalf("\t%s\tTest %d:\tunitDir = %q, want %q", failed, i, p.unitDir, want)
+			}
+			t.Logf("\t%s\tTest %d:\tledger resolved to %s.", succeed, i, p.ledger)
+		}
+	}
+}
+
+func TestStateHomeFromEnvironment(t *testing.T) {
+	tt := []struct {
+		in   string
+		want string
+	}{
+		{in: "HOME=/data/icarus/home XDG_STATE_HOME=/data/icarus/home/.local/state XDG_CONFIG_HOME=/x", want: "/data/icarus/home/.local/state"},
+		{in: "HOME=/home/n0ko\n", want: ""},
+		{in: "", want: ""},
+	}
+	for i, test := range tt {
+		if got := stateHomeFromEnvironment(test.in); got != test.want {
+			t.Fatalf("\t%s\tTest %d:\tstateHomeFromEnvironment(%q) = %q, want %q", failed, i, test.in, got, test.want)
+		}
+	}
+}
+
 func TestBootstrapUnparks(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "fizzbuzz")

@@ -139,7 +139,8 @@ ENVIRONMENT
   ICKY_REMOTE_HOST   default for --remote-host when it is not passed explicitly; --local ignores it
 
 FILES
-  ${XDG_STATE_HOME:-~/.local/state}/icky/ports.json                port ledger
+  ${XDG_STATE_HOME:-~/.local/state}/icky/ports.json                port ledger (XDG_STATE_HOME unset: derived
+                                                                    from icarus-gateway.service when the host runs one)
   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service  template unit
   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@<PORT>.service.d/override.conf
   ${XDG_CONFIG_HOME:-~/.config}/systemd/user/icarus-serve@.service.d/wg-bind.conf
@@ -197,7 +198,7 @@ func run(args []string) error {
 		return err
 	}
 
-	p, err := resolvePaths()
+	p, err := resolvePaths(os.Stdout)
 	if err != nil {
 		return err
 	}
@@ -246,7 +247,20 @@ func applyRemoteDefaults(o *options, getenv func(string) string) error {
 	return nil
 }
 
-func resolvePaths() (paths, error) {
+// resolvePaths fixes the ledger, lock and unit directories for this
+// invocation. The unit directory always follows the login user's
+// XDG_CONFIG_HOME, because that is where `systemctl --user` loads units
+// from. The ledger does NOT follow the login environment blindly: with
+// XDG_STATE_HOME unset it is derived from the host's own
+// icarus-gateway.service (deriveLocalStateHome), the same rule remote
+// dispatch applies over ssh (remoteEnvWithDerivedStateHome). On a host
+// whose serves run under a different HOME than the operator's shell (the
+// gateway cutover: units carry HOME=/data/icarus/home while the shell has
+// /home/n0ko), the login default would write a ledger no serve ever reads,
+// so a freshly registered project never appears in the instance picker.
+// An explicit XDG_STATE_HOME still wins, and a host with no reachable
+// icarus-gateway.service keeps the ordinary login default.
+func resolvePaths(out io.Writer) (paths, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return paths{}, fmt.Errorf("home dir: %w", err)
@@ -255,6 +269,12 @@ func resolvePaths() (paths, error) {
 		home = real
 	}
 	stateHome := os.Getenv("XDG_STATE_HOME")
+	if stateHome == "" {
+		if derived := deriveLocalStateHome(); derived != "" {
+			fmt.Fprintf(out, "icky: derived XDG_STATE_HOME=%s from icarus-gateway.service's own environment\n", derived)
+			stateHome = derived
+		}
+	}
 	if stateHome == "" {
 		stateHome = filepath.Join(home, ".local", "state")
 	}

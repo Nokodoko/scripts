@@ -159,12 +159,35 @@ var deriveRemoteStateHome = func(host string) (string, error) {
 		}
 		return "", nil
 	}
-	for _, field := range strings.Fields(string(out)) {
+	return stateHomeFromEnvironment(string(out)), nil
+}
+
+// deriveLocalStateHome is deriveRemoteStateHome for THIS host: the
+// XDG_STATE_HOME the local icarus-gateway.service runs under, or "" when the
+// host runs no such unit (not-found, inactive, or systemctl itself failing —
+// all mean "nothing to derive", never an error, so a plain host keeps the
+// ordinary login default). resolvePaths calls it whenever the invocation's
+// own environment carries no XDG_STATE_HOME. A package var for the same
+// reason as deriveRemoteStateHome: tests substitute it.
+var deriveLocalStateHome = func() string {
+	out, err := exec.Command("systemctl", "--user", "show", "icarus-gateway.service",
+		"-p", "Environment", "--value").Output()
+	if err != nil {
+		return ""
+	}
+	return stateHomeFromEnvironment(string(out))
+}
+
+// stateHomeFromEnvironment extracts XDG_STATE_HOME from the value of a
+// systemd unit's Environment= property (`systemctl show -p Environment
+// --value`: KEY=VALUE pairs separated by whitespace). "" when absent.
+func stateHomeFromEnvironment(environment string) string {
+	for _, field := range strings.Fields(environment) {
 		if v, ok := strings.CutPrefix(field, "XDG_STATE_HOME="); ok {
-			return v, nil
+			return v
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // narrateRemoteBind prints, for operator visibility only, the bind address
