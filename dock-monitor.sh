@@ -134,13 +134,18 @@ switch_to_wifi() {
     log "wlan0 active"
 }
 
-# Count connected DP outputs
-count_dp() {
+# Count connected EXTERNAL outputs (DP *and* HDMI).
+# This MUST include HDMI: the lewis desk drives one of its panels over HDMI-1,
+# so a DP-only count read 1 when 2 externals were plugged, which sent the desk
+# down the "Single external -> mobile layout" branch and hotswapped dwm to the
+# pertag/mobile build (verified: /tmp/dwm-monitor-state showed version=mobile
+# with all four panels connected). The old grep was `^DP-[0-9]+ connected`.
+count_external() {
     # grep -c prints the count but EXITS 1 on zero matches; the old
     # `|| echo 0` then appended a SECOND "0", yielding "0\n0" and
     # downstream `[[ -ge ]]` arithmetic-syntax errors. Capture + default.
     local n
-    n=$(xrandr --query 2>/dev/null | grep -cE '^DP-[0-9]+ connected') || true
+    n=$(xrandr --query 2>/dev/null | grep -cE '^(DP|HDMI)-[0-9]+ connected') || true
     printf '%s\n' "${n:-0}"
 }
 
@@ -240,8 +245,8 @@ handle_hotplug() {
         sleep 3  # Let MST hub settle after hotplug event
 
         local dp_count
-        dp_count=$(count_dp)
-        log "Hotplug event: $dp_count external DP outputs detected"
+        dp_count=$(count_external)
+        log "Hotplug event: $dp_count external (DP+HDMI) outputs detected"
 
         if [[ "$dp_count" -ge 2 ]]; then
             switch_to_ethernet
