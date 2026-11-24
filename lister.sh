@@ -5,15 +5,28 @@
 #   - If invoked with no args (the dwm keybinding path) we relaunch ourselves
 #     inside a kitty window using the "kitty-lister" class so dwm's Rule
 #     can float + center + size us.
-#   - Inside the kitty child we set INSIDE=1 and run the gum picker.
+#   - Inside the kitty child we set INSIDE=1 and run the Functions screen.
 #
-# Each picker runs in its own color scheme by exporting GUM_CHOOSE_* vars
-# before invoking gum. Colors per spec:
+# Two kinds of screen:
+#   live list  (Functions, wifi, blue, mount) — one screen that stays open:
+#              the cursor sits on a row, a key acts on that row in place, and
+#              the list refreshes itself every 2 s. Nothing is re-picked
+#              between two actions (the same shape as audio-menu).
+#                j / k  ↓ / ↑   move        g / G   first / last
+#                enter  l  →     act on the row (connect, mount, open …)
+#                r               rescan (wifi, blue)
+#                q  h  ←  esc   back
+#              On Functions a letter jumps straight in: r x p w b m.
+#   tv picker  (run, killer, pass) — long lists where typing to filter is the
+#              fast path; these are unchanged and close after one pick.
+#
+# Colors per lister:
 #   run     -> green   (#00FF00)
 #   killer  -> red     (#FF3030)
 #   pass    -> magenta (#FF00FF)
 #   wifi    -> yellow  (#FFD700)
-#   blue    -> cyan    (delegated to existing blue_connect script)
+#   blue    -> cyan    (#00FFFF)
+#   mount   -> orange  (#FFA500)
 
 set -u
 
@@ -84,8 +97,8 @@ fmt_row() {
 }
 
 # Back sentinel prepended to every filter list; if picked, signals return.
-# Styled italic + dim white so it matches the column-1 aesthetic.
-BACK_LABEL=$'\033[3;2;37m← Back\033[0m'
+# Only the plain form is used — every menu prints "← Back" and applies styling
+# at its own printf site, so no pre-styled variant is needed here.
 BACK_PLAIN="← Back"
 
 notify() { notify-send "$@" 2>/dev/null || true; }
@@ -174,278 +187,445 @@ run_pass() {
     exit 0
 }
 
-run_wifi() {
-    # Wi-Fi via iwd (iwctl). Requires passwordless sudo for iwctl (iwd's
-    # dbus ACL restricts non-root); we use `sudo -n iwctl` throughout.
-    #
-    # Root-cause of prior failure: script depended on /etc/netctl/ which
-    # this system does not have, and nmcli is not installed. iwd is the
-    # active network stack. Falling back to the correct tool.
-    local iface nets_raw pick plain ssid
+# --- live list engine ----------------------------------------------------------
+#
+# A screen is a build function that fills the row table with live_add, and an
+# act function that runs on the row under the cursor. live_list owns the
+# cursor, the redraw and the keys. Its ll_* locals are read by the build / act
+# / key functions it calls (bash dynamic scope): ll_cur is the cursor row.
 
-    # Pick the first available wifi station.
-    iface=$(sudo -n iwctl station list 2>/dev/null \
-        | sed -E 's/\x1b\[[0-9;]*m//g' \
-        | awk '/^-+$/{dash++; next} dash>=2 && NF>=1 && $1!="Name"{print $1; exit}')
-    if [ -z "$iface" ]; then
-        notify -u critical "wifi" "no iwd station found (is iwd running?)"
+L_ID=()
+L_STATE=()
+L_HOT=()
+L_TEXT=()
+L_AUX=()
+L_COL=()
+L_NOTE=''
+L_MSG=''
+
+LL_RESET=$'\e[0m'
+LL_BOLD=$'\e[1m'
+LL_EOL=$'\e[K'
+LL_DIM=$'\e[38;2;'$(hex_to_rgb "#4a5357")m
+
+trap 'printf "\e[?25h\e[0m"' EXIT
+
+# live_add <id> <state> <hot 0|1> <text> [aux] [hex colour]
+#   id     what the cursor is restored by after a refresh
+#   state  short tag shown as [state]; empty for none
+#   hot    1 paints the row in the screen's colour (connected, mounted)
+#   aux    free slot for the act function (a device name, …)
+#   colour overrides the row colour (the Functions screen uses it)
+live_add() {
+    L_ID+=("$1")
+    L_STATE+=("$2")
+    L_HOT+=("$3")
+    L_TEXT+=("$4")
+    L_AUX+=("${5:-}")
+    L_COL+=("${6:-}")
+}
+
+# Rebuild the table and put the cursor back on the row it was on (by id), so a
+# row appearing or vanishing never moves it onto a different one.
+live_rebuild() {
+    local i
+    L_ID=()
+    L_STATE=()
+    L_HOT=()
+    L_TEXT=()
+    L_AUX=()
+    L_COL=()
+    L_NOTE=''
+    "$ll_build"
+    for i in "${!L_ID[@]}"; do
+        if [ "${L_ID[$i]}" = "$ll_id" ]; then
+            ll_cur=$i
+            break
+        fi
+    done
+    [ "$ll_cur" -lt "${#L_ID[@]}" ] || ll_cur=$((${#L_ID[@]} - 1))
+    [ "$ll_cur" -ge 0 ] || ll_cur=0
+}
+
+live_draw() {
+    local rows='' cols='' n=${#L_ID[@]} i w=0 tag line fg view end out pos=''
+    read -r rows cols < <(stty size 2>/dev/null) || true
+    rows=${rows:-24}
+    cols=${cols:-80}
+    view=$((rows - 6))
+    [ "$view" -ge 1 ] || view=1
+    [ "$ll_cur" -ge "$ll_top" ] || ll_top=$ll_cur
+    [ "$ll_cur" -lt $((ll_top + view)) ] || ll_top=$((ll_cur - view + 1))
+    end=$((ll_top + view))
+    [ "$end" -le "$n" ] || end=$n
+
+    for i in "${!L_STATE[@]}"; do
+        [ "${#L_STATE[$i]}" -le "$w" ] || w=${#L_STATE[$i]}
+    done
+
+    out=$'\e[H'"  ${LL_BOLD}${ll_fg}${ll_title}${LL_RESET}  ${LL_DIM}${L_NOTE}${LL_RESET}${LL_EOL}"$'\n'"${LL_EOL}"$'\n'
+    if [ "$n" -eq 0 ]; then
+        out+="    ${LL_DIM}${ll_empty}${LL_RESET}${LL_EOL}"$'\n'
+    fi
+    for ((i = ll_top; i < end; i++)); do
+        tag=''
+        if [ "$w" -gt 0 ]; then
+            if [ -n "${L_STATE[$i]}" ]; then
+                printf -v tag '%-*s ' $((w + 2)) "[${L_STATE[$i]}]"
+            else
+                printf -v tag '%*s ' $((w + 2)) ''
+            fi
+        fi
+        line="${tag}${L_TEXT[$i]}"
+        if [ "${#line}" -gt $((cols - 6)) ]; then
+            line="${line:0:$((cols - 7))}…"
+        fi
+        fg=''
+        if [ -n "${L_COL[$i]}" ]; then
+            fg=$'\e[38;2;'$(hex_to_rgb "${L_COL[$i]}")m
+        elif [ "${L_HOT[$i]}" = "1" ]; then
+            fg=$ll_fg
+        fi
+        if [ "$i" = "$ll_cur" ]; then
+            out+="  ${LL_BOLD}${fg}▸ ${line}${LL_RESET}${LL_EOL}"$'\n'
+        else
+            out+="  ${fg}  ${line}${LL_RESET}${LL_EOL}"$'\n'
+        fi
+    done
+    if [ "$n" -gt "$view" ]; then
+        pos="   $((ll_cur + 1))/$n"
+    fi
+    out+="${LL_EOL}"$'\n'"  ${LL_DIM}${ll_hint}${pos}${LL_RESET}${LL_EOL}"$'\n'
+    out+="  ${ll_fg}${L_MSG}${LL_RESET}${LL_EOL}"$'\n\e[J'
+    printf '%s' "$out"
+}
+
+# live_say <text> — put a progress line on screen before a slow call.
+live_say() {
+    L_MSG=$1
+    live_draw
+}
+
+# live_list <title> <hex colour> <build fn> <act fn> <hint> [key fn] [empty text]
+#   key fn  gets every key the engine does not own; returns 0 when it handled
+#           the key (the list is then rebuilt), 1 to let it fall through.
+live_list() {
+    local ll_title=$1 ll_colour=$2 ll_build=$3 ll_act=$4 ll_hint=$5
+    local ll_keyfn=${6:-} ll_empty=${7:-nothing here}
+    local ll_cur=0 ll_top=0 ll_id='' ll_fg key rest rc n
+    ll_fg=$'\e[38;2;'$(hex_to_rgb "$ll_colour")m
+    L_MSG=''
+    live_rebuild
+    printf '\e[?25l\e[2J'
+    while :; do
+        live_draw
+        # A nested screen overwrites the row table, so the id to restore is
+        # taken here, while the table is still this screen's own.
+        ll_id=${L_ID[$ll_cur]:-}
+        n=${#L_ID[@]}
+        # The 2 s timeout refreshes without a key: a device that connects, a
+        # drive plugged in or a finished scan shows up on its own.
+        IFS= read -rsn1 -t 2 key
+        rc=$?
+        if [ "$rc" -gt 128 ]; then
+            live_rebuild
+            continue
+        fi
+        # Any other failure is end of input (the terminal went away).
+        [ "$rc" -eq 0 ] || break
+        if [ "$key" = $'\e' ]; then
+            rest=''
+            IFS= read -rsn2 -t 0.05 rest || true
+            case "$rest" in
+            '[A' | 'OA') key=k ;;
+            '[B' | 'OB') key=j ;;
+            '[C' | 'OC') key=l ;;
+            '[D' | 'OD') key=h ;;
+            '') key=q ;;
+            *)
+                # An unmapped CSI sequence (PgUp is `[5~`): swallow up to its
+                # final byte so the tail is not read as a key.
+                case "$rest" in
+                '['[0-9\;])
+                    while IFS= read -rsn1 -t 0.05 rest; do
+                        case "$rest" in
+                        [0-9\;]) ;;
+                        *) break ;;
+                        esac
+                    done
+                    ;;
+                esac
+                continue
+                ;;
+            esac
+        fi
+        case "$key" in
+        q | h) break ;;
+        j) [ "$n" -eq 0 ] || ll_cur=$(((ll_cur + 1) % n)); continue ;;
+        k) [ "$n" -eq 0 ] || ll_cur=$(((ll_cur - 1 + n) % n)); continue ;;
+        g) ll_cur=0; continue ;;
+        G) [ "$n" -eq 0 ] || ll_cur=$((n - 1)); continue ;;
+        esac
+        if [ -n "$ll_keyfn" ] && "$ll_keyfn" "$key"; then
+            live_rebuild
+            continue
+        fi
+        case "$key" in
+        '' | l | ' ')
+            [ "$n" -eq 0 ] || "$ll_act"
+            live_rebuild
+            ;;
+        esac
+    done
+    printf '\e[2J\e[H'
+}
+
+# --- wifi ----------------------------------------------------------------------
+
+WIFI_IFACE=''
+
+# Rows from `iwctl get-networks`. iwctl draws the unlit part of the signal
+# meter as grey stars; they are turned into dashes before the ANSI is
+# stripped, so `***-` reads as three of four.
+wifi_build() {
+    local conn ssid sec sig text
+    L_NOTE="iface $WIFI_IFACE"
+    while IFS=$'\x1f' read -r conn ssid sec sig; do
+        [ -n "$ssid" ] || continue
+        printf -v text '%-34s %-8s %s' "$ssid" "$sec" "$sig"
+        if [ "$conn" = "1" ]; then
+            live_add "$ssid" connected 1 "$text"
+        else
+            live_add "$ssid" '' 0 "$text"
+        fi
+    done < <(sudo -n iwctl station "$WIFI_IFACE" get-networks 2>/dev/null |
+        awk -v S=$'\x1f' '
+            {
+                while (match($0, /\033\[1;90m\*+/)) {
+                    g = substr($0, RSTART, RLENGTH)
+                    gsub(/\*/, "-", g)
+                    $0 = substr($0, 1, RSTART - 1) g substr($0, RSTART + RLENGTH)
+                }
+                gsub(/\033\[[0-9;]*m/, "")
+            }
+            /Available networks/ { inblk = 1; next }
+            inblk && /^-+$/ { dash++; next }
+            inblk && dash >= 2 && NF >= 3 {
+                conn = ($0 ~ /^[[:space:]]*>/) ? 1 : 0
+                sub(/^[[:space:]]*>?[[:space:]]*/, "")
+                ssid = $1
+                for (i = 2; i <= NF - 2; i++) ssid = ssid " " $i
+                print conn S ssid S $(NF - 1) S $NF
+            }')
+}
+
+# Connect to the row's network. iwctl is given the terminal: a known network
+# connects silently, a new one prompts for its passphrase right here.
+wifi_act() {
+    local ssid=${L_ID[$ll_cur]}
+    printf '\e[?25h\e[2J\e[H'
+    echo "Connecting to $ssid …"
+    if sudo -n iwctl station "$WIFI_IFACE" connect "$ssid"; then
+        L_MSG="connected: $ssid"
+    else
+        L_MSG="failed: $ssid"
+        sleep 1.5
+    fi
+    printf '\e[?25l\e[2J'
+}
+
+wifi_key() {
+    case "$1" in
+    r)
+        sudo -n iwctl station "$WIFI_IFACE" scan >/dev/null 2>&1 || true
+        L_MSG='scanning …'
+        return 0
+        ;;
+    esac
+    return 1
+}
+
+run_wifi() {
+    # Wi-Fi via iwd (iwctl). Requires passwordless sudo for iwctl (iwd's dbus
+    # ACL restricts non-root); `sudo -n iwctl` is used throughout.
+    WIFI_IFACE=$(sudo -n iwctl station list 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' |
+        awk '/^-+$/{dash++; next} dash>=2 && NF>=1 && $1!="Name"{print $1; exit}')
+    if [ -z "$WIFI_IFACE" ]; then
         gum style --border double --padding "1" --foreground "#FFD700" \
             "Wi-Fi unavailable — no iwd station" 2>/dev/null || true
         sleep 2
         return 1
     fi
 
-    # Trigger a rescan (non-blocking best-effort). iwd serves its last cached
-    # scan from get-networks immediately, so show that fast instead of
-    # blocking a full second on every open; the fresh scan lands shortly after.
-    sudo -n iwctl station "$iface" scan >/dev/null 2>&1 || true
-    sleep 0.5
+    # Best-effort rescan. iwd serves its cached scan at once, so the list is
+    # on screen immediately and the fresh results arrive with the next refresh.
+    sudo -n iwctl station "$WIFI_IFACE" scan >/dev/null 2>&1 || true
 
-    # Collect available networks. iwctl output has a header block + table;
-    # strip ANSI, skip headers, keep lines that start with >= 2 spaces.
-    nets_raw=$(sudo -n iwctl station "$iface" get-networks 2>/dev/null \
-        | sed -E 's/\x1b\[[0-9;]*m//g' \
-        | awk '
-            /Available networks/ {inblk=1; next}
-            inblk && /^--+$/ {dash++; next}
-            inblk && dash>=2 && NF>=2 {
-                # Lines may start with ">" (connected marker) + spaces.
-                line=$0
-                sub(/^[[:space:]]*>?[[:space:]]*/,"",line)
-                if (line ~ /^Name/) next
-                print line
-            }')
-
-    if [ -z "$nets_raw" ]; then
-        notify -u critical "wifi" "no networks found after scan"
-        gum style --border double --padding "1" --foreground "#FFD700" \
-            "No Wi-Fi networks found" 2>/dev/null || true
-        sleep 2
-        return 1
-    fi
-
-    # Feed to tv. Each line: "<ssid>  <security>  <signal>"
-    # We use file-based source to avoid quoting hell.
-    local tmp
-    tmp=$(mktemp)
-    {
-        printf '%s\n' "← Back"
-        printf '%s\n' "$nets_raw"
-    } > "$tmp"
-    pick=$(tv --source-command "cat $tmp" --input-header "Wi-Fi Networks (iface: $iface)" --no-sort --no-preview)
-    local rc=$?
-    rm -f "$tmp"
-    [ $rc -eq 0 ] || return 0
-    [ -n "$pick" ] || return 0
-    plain=$(printf '%s' "$pick" | sed -E 's/\x1b\[[0-9;]*m//g')
-    case "$plain" in *"$BACK_PLAIN"*|"← Back") return 0 ;; esac
-
-    # The first token(s) until a gap of 2+ spaces is the SSID. Simpler:
-    # iwctl columns are whitespace-separated with single spaces inside
-    # name only rarely; take all but last two fields as SSID.
-    ssid=$(printf '%s' "$plain" | awk '{
-        if (NF<=2) { print $0; exit }
-        out=$1; for (i=2;i<=NF-2;i++) out=out" "$i; print out
-    }')
-    [ -n "$ssid" ] || return 0
-
-    # Connect. Known networks connect silently; new networks need a
-    # passphrase — iwctl will prompt interactively in this terminal.
-    if sudo -n iwctl station "$iface" connect "$ssid" 2>/dev/null; then
-        notify "wifi" "connected: $ssid"
-    else
-        # Interactive passphrase attempt.
-        if sudo iwctl station "$iface" connect "$ssid"; then
-            notify "wifi" "connected: $ssid"
-        else
-            notify -u critical "wifi" "failed: $ssid"
-        fi
-    fi
-    exit 0
+    live_list $'\xf3\xb0\x96\xa9  Wi-Fi' "#FFD700" wifi_build wifi_act \
+        "j/k move   enter connect   r rescan   q back" wifi_key \
+        "no networks yet — scanning …"
 }
 
-# Stop the background discovery scan started by run_blue.
-_blue_stop_scan() {
-    kill "$1" 2>/dev/null || true
+# --- bluetooth -----------------------------------------------------------------
+
+BLUE_SCAN_PID=''
+
+blue_scanning() {
+    [ -n "$BLUE_SCAN_PID" ] && kill -0 "$BLUE_SCAN_PID" 2>/dev/null
+}
+
+# Discovery runs in the background for 12 s so newly advertised devices
+# accumulate while the list is open; the list never waits on it.
+blue_scan_start() {
+    [ -z "$BLUE_SCAN_PID" ] || kill "$BLUE_SCAN_PID" 2>/dev/null || true
+    (exec bluetoothctl --timeout 12 scan on >/dev/null 2>&1) &
+    BLUE_SCAN_PID=$!
+}
+
+blue_scan_stop() {
+    [ -z "$BLUE_SCAN_PID" ] || kill "$BLUE_SCAN_PID" 2>/dev/null || true
+    BLUE_SCAN_PID=''
     bluetoothctl --timeout 1 scan off >/dev/null 2>&1 &
     disown 2>/dev/null || true
 }
 
-run_blue() {
-    # Bluetooth with tv fuzzy picker. Shows:
-    #   [connected] / [paired] / [new]  <MAC>  <Name>
-    # On select:
-    #   connected  -> disconnect  (toggle)
-    #   paired     -> connect
-    #   new        -> trust + pair + connect  (blocking one-shots)
-    # Graceful errors for bluetoothd down / rfkill blocked.
+# Connected first, then paired, then new (unpaired) devices.
+blue_build() {
+    local connected paired state mac name hot
+    if blue_scanning; then
+        L_NOTE='scanning for new devices …'
+    else
+        L_NOTE='r to scan for new devices'
+    fi
+    connected=$(bluetoothctl devices Connected 2>/dev/null | awk '/^Device /{print $2}')
+    paired=$(bluetoothctl devices Paired 2>/dev/null | awk '/^Device /{print $2}')
+    while IFS=$'\x1f' read -r state mac name; do
+        [ -n "$mac" ] || continue
+        hot=0
+        [ "$state" != "connected" ] || hot=1
+        live_add "$mac" "$state" "$hot" "$mac  $name" "$name"
+    done < <(bluetoothctl devices 2>/dev/null |
+        awk -v S=$'\x1f' -v cm="$connected" -v pm="$paired" '
+            BEGIN {
+                nc = split(cm, a, "\n"); for (i = 1; i <= nc; i++) c[a[i]] = 1
+                np = split(pm, b, "\n"); for (i = 1; i <= np; i++) p[b[i]] = 1
+            }
+            /^Device / {
+                mac = $2
+                name = $0
+                sub(/^Device [^ ]+ ?/, "", name)
+                if (c[mac]) print 0 S "connected" S mac S name
+                else if (p[mac]) print 1 S "paired" S mac S name
+                else print 2 S "new" S mac S name
+            }' | sort -s -t $'\x1f' -k1,1n | cut -d $'\x1f' -f2-)
+}
 
+blue_connected() {
+    bluetoothctl info "$1" 2>/dev/null | grep -q "Connected: yes"
+}
+
+# connected -> disconnect, paired -> connect, new -> trust + pair + connect.
+# bluetoothctl return codes are unreliable, so the outcome is read back from
+# `bluetoothctl info`.
+blue_act() {
+    local mac=${L_ID[$ll_cur]} state=${L_STATE[$ll_cur]} name=${L_AUX[$ll_cur]}
+    case "$state" in
+    connected)
+        live_say "Disconnecting $name …"
+        timeout 20 bluetoothctl disconnect "$mac" >/dev/null 2>&1
+        if blue_connected "$mac"; then
+            L_MSG="disconnect failed: $name"
+        else
+            L_MSG="disconnected: $name"
+        fi
+        ;;
+    paired)
+        live_say "Connecting $name …"
+        timeout 25 bluetoothctl connect "$mac" >/dev/null 2>&1
+        if blue_connected "$mac"; then
+            L_MSG="connected: $name"
+        else
+            L_MSG="connect failed: $name"
+        fi
+        ;;
+    new)
+        # Each one-shot `bluetoothctl <cmd>` returns only when its D-Bus
+        # operation resolves, so pairing fully completes before connect runs.
+        # Discovery must be running until pairing is done, or BlueZ evicts
+        # the not-yet-paired device from its cache.
+        blue_scanning || blue_scan_start
+        bluetoothctl trust "$mac" >/dev/null 2>&1
+        live_say "Pairing $name …"
+        timeout 40 bluetoothctl pair "$mac" >/dev/null 2>&1
+        sleep 0.5
+        live_say "Connecting $name …"
+        timeout 25 bluetoothctl connect "$mac" >/dev/null 2>&1
+        if blue_connected "$mac"; then
+            L_MSG="paired + connected: $name"
+        else
+            L_MSG="pair / connect failed: $name"
+        fi
+        ;;
+    esac
+}
+
+blue_key() {
+    case "$1" in
+    r)
+        blue_scan_start
+        L_MSG=''
+        return 0
+        ;;
+    esac
+    return 1
+}
+
+run_blue() {
     # Service + rfkill preflight.
     if ! systemctl is-active --quiet bluetooth 2>/dev/null; then
-        notify -u critical "blue" "bluetooth service inactive"
         gum style --border double --padding "1" --foreground "#00FFFF" \
             "Bluetooth service is not running" 2>/dev/null || true
         sleep 2
         return 1
     fi
     if rfkill list bluetooth 2>/dev/null | grep -qi 'blocked: yes'; then
-        notify -u critical "blue" "bluetooth blocked by rfkill"
         gum style --border double --padding "1" --foreground "#00FFFF" \
             "Bluetooth blocked (rfkill)" 2>/dev/null || true
         sleep 2
         return 1
     fi
 
-    # Ensure adapter powered on.
-    bluetoothctl show 2>/dev/null | grep -q "Powered: yes" \
-        || bluetoothctl power on >/dev/null 2>&1 || true
+    bluetoothctl show 2>/dev/null | grep -q "Powered: yes" ||
+        bluetoothctl power on >/dev/null 2>&1 || true
 
-    # Background discovery: scan while the menu is open so newly advertised
-    # devices accumulate. We no longer block the UI on a fixed 3s sleep —
-    # cached (connected/paired) devices render instantly; a "↻ Rescan" entry
-    # lets the user wait for new devices only when they actually want to pair.
-    ( bluetoothctl --timeout 12 scan on >/dev/null 2>&1 ) &
-    local scan_pid=$!
-
-    local pick plain rc tmp
-    while :; do
-        # Build merged device list (cached — instant).
-        tmp=$(mktemp)
-        {
-            printf '%s\n' "← Back"
-            printf '%s\n' "↻ Rescan"
-            # Connected first, then paired (not connected), then others (new).
-            local connected_macs paired_macs all_lines
-            connected_macs=$(bluetoothctl devices Connected 2>/dev/null | awk '/^Device /{print $2}')
-            paired_macs=$(bluetoothctl devices Paired 2>/dev/null | awk '/^Device /{print $2}')
-            all_lines=$(bluetoothctl devices 2>/dev/null)
-
-            # Emit connected
-            printf '%s\n' "$all_lines" | awk -v cm="$connected_macs" '
-                BEGIN { n=split(cm,a,"\n"); for(i=1;i<=n;i++) c[a[i]]=1 }
-                /^Device / && c[$2] {
-                    mac=$2; $1=""; $2=""; sub(/^  /,"");
-                    printf "[connected] %s  %s\n", mac, $0
-                }'
-            # Emit paired-but-not-connected
-            printf '%s\n' "$all_lines" | awk -v cm="$connected_macs" -v pm="$paired_macs" '
-                BEGIN {
-                    nc=split(cm,a,"\n"); for(i=1;i<=nc;i++) c[a[i]]=1
-                    np=split(pm,b,"\n"); for(i=1;i<=np;i++) p[b[i]]=1
-                }
-                /^Device / && p[$2] && !c[$2] {
-                    mac=$2; $1=""; $2=""; sub(/^  /,"");
-                    printf "[paired]    %s  %s\n", mac, $0
-                }'
-            # Emit new (unpaired, not connected)
-            printf '%s\n' "$all_lines" | awk -v cm="$connected_macs" -v pm="$paired_macs" '
-                BEGIN {
-                    nc=split(cm,a,"\n"); for(i=1;i<=nc;i++) c[a[i]]=1
-                    np=split(pm,b,"\n"); for(i=1;i<=np;i++) p[b[i]]=1
-                }
-                /^Device / && !p[$2] && !c[$2] {
-                    mac=$2; $1=""; $2=""; sub(/^  /,"");
-                    printf "[new]       %s  %s\n", mac, $0
-                }'
-        } > "$tmp"
-
-        pick=$(tv --source-command "cat $tmp" --input-header "Bluetooth ([connected]/[paired]/[new] · ↻ Rescan for new)" --no-sort --no-preview)
-        rc=$?
-        rm -f "$tmp"
-
-        [ $rc -eq 0 ] || { _blue_stop_scan "$scan_pid"; return 0; }
-        [ -n "$pick" ] || { _blue_stop_scan "$scan_pid"; return 0; }
-        plain=$(printf '%s' "$pick" | sed -E 's/\x1b\[[0-9;]*m//g')
-        case "$plain" in
-            *"$BACK_PLAIN"*|"← Back") _blue_stop_scan "$scan_pid"; return 0 ;;
-            *"↻ Rescan"*)
-                # Restart discovery and give it a beat to surface new devices,
-                # then rebuild the list.
-                kill "$scan_pid" 2>/dev/null || true
-                ( bluetoothctl --timeout 12 scan on >/dev/null 2>&1 ) &
-                scan_pid=$!
-                sleep 2.5
-                continue
-                ;;
-        esac
-        break
-    done
-
-    # Parse: "[state]  <MAC>  <Name>"
-    local state mac name
-    state=$(printf '%s' "$plain" | awk '{print $1}')
-    mac=$(printf   '%s' "$plain" | awk '{print $2}')
-    name=$(printf  '%s' "$plain" | awk '{for(i=3;i<=NF;i++) printf "%s%s", $i, (i<NF?" ":"\n")}')
-    [ -n "$mac" ] || { _blue_stop_scan "$scan_pid"; return 0; }
-
-    case "$state" in
-        "[connected]")
-            _blue_stop_scan "$scan_pid"
-            gum spin --title "Disconnecting $name…" -- bluetoothctl disconnect "$mac" \
-                && notify "blue" "disconnected: $name" \
-                || notify -u critical "blue" "disconnect failed: $name"
-            ;;
-        "[paired]")
-            _blue_stop_scan "$scan_pid"
-            gum spin --title "Connecting $name…" -- bluetoothctl connect "$mac" \
-                && notify "blue" "connected: $name" \
-                || notify -u critical "blue" "connect failed: $name"
-            ;;
-        "[new]")
-            # Blocking one-shot sequence. In BlueZ 5.86 each `bluetoothctl
-            # <cmd>` runs its own mainloop and returns only when the D-Bus
-            # operation resolves — so pairing fully completes (bond + agent
-            # negotiation) before connect runs, unlike the old single piped
-            # session that issued `quit` mid-bond and only worked by luck.
-            # The one-shot also auto-registers a Just-Works pairing agent for
-            # its duration. Scan is kept running until AFTER pairing so BlueZ
-            # does not evict the not-yet-paired device from its cache.
-            bluetoothctl trust "$mac" >/dev/null 2>&1
-            gum spin --title "Pairing $name…" --show-error -- bluetoothctl pair "$mac" || true
-            sleep 0.5
-            gum spin --title "Connecting $name…" --show-error -- bluetoothctl connect "$mac" || true
-            _blue_stop_scan "$scan_pid"
-            # bluetoothctl return codes are unreliable; verify via info.
-            if bluetoothctl info "$mac" 2>/dev/null | grep -q "Connected: yes"; then
-                notify "blue" "paired+connected: $name"
-            else
-                notify -u critical "blue" "pair/connect failed: $name"
-            fi
-            ;;
-        *)
-            _blue_stop_scan "$scan_pid"
-            notify -u critical "blue" "unknown state: $state"
-            ;;
-    esac
-    exit 0
+    blue_scan_start
+    live_list "Bluetooth" "#00FFFF" blue_build blue_act \
+        "j/k move   enter connect / disconnect / pair   r rescan   q back" blue_key \
+        "no devices yet — scanning …"
+    blue_scan_stop
 }
 
-run_mount() {
-    # Removable-device mount/unmount toggle with tv fuzzy picker. Lists ONLY
-    # hotplug / USB / RM=1 block devices that carry a filesystem:
-    #   [unmounted] <dev>  <size>  <fstype>  <label>   -> mount
-    #   [mounted]   <dev>  <size>  <fstype>  <mnt>     -> unmount  (toggle)
-    #
-    # Internal system partitions (/, /home, swap on the NVMe) are excluded so a
-    # stray keybind can never unmount the root fs.
-    #
-    # Mount strategy mirrors run_wifi's "clean path, then fall back":
-    #   1. udisksctl mount  — no sudo, auto-creates /run/media/$USER/<label>.
-    #      The udisks2 unit may read "inactive" but udisksd is D-Bus-activated,
-    #      so the call still spins it up on demand.
-    #   2. sudo -n mount     — passwordless fallback into an auto-made mountpoint
-    #      when udisks is genuinely unavailable.
-    local tmp pick plain state dev rc
+# --- mount ---------------------------------------------------------------------
 
-    # lsblk -P emits stable KEY="value" pairs so parsing never depends on column
-    # position. A device counts as removable if it OR its parent disk is
-    # usb/hotplug/RM — USB SSD enclosures report RM=0 on the partition, so the
-    # parent disk's TRAN=usb is the reliable signal (PKNAME links the two).
-    tmp=$(mktemp)
-    {
-        printf '%s\n' "← Back"
-        lsblk -P -o NAME,PKNAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,TYPE,HOTPLUG,TRAN,RM 2>/dev/null \
-        | awk '
+# Removable filesystems only: hotplug / USB / RM=1 block devices that carry a
+# filesystem. Internal system partitions are excluded so a stray key can never
+# unmount the root fs.
+#
+# lsblk -P emits stable KEY="value" pairs so parsing never depends on column
+# position. A device counts as removable if it OR its parent disk is
+# usb/hotplug/RM — USB SSD enclosures report RM=0 on the partition, so the
+# parent disk's TRAN=usb is the reliable signal (PKNAME links the two).
+mount_build() {
+    local state dev size fst where text hot
+    while IFS=$'\x1f' read -r state dev size fst where; do
+        [ -n "$dev" ] || continue
+        printf -v text '%-14s %-9s %-7s %s' "$dev" "$size" "$fst" "$where"
+        hot=0
+        [ "$state" != "mounted" ] || hot=1
+        live_add "$dev" "$state" "$hot" "$text"
+    done < <(lsblk -P -o NAME,PKNAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,TYPE,HOTPLUG,TRAN,RM 2>/dev/null |
+        awk -v S=$'\x1f' '
             {
                 delete f
                 s=$0
@@ -469,140 +649,141 @@ run_mount() {
                     if (!rem) continue         # internal device -> skip
                     dev="/dev/" NAME[i]
                     if (MNT[i]=="")
-                        printf "[unmounted] %-14s %-9s %-7s %s\n", dev, SIZE[i], FST[i], LAB[i]
+                        print "unmounted" S dev S SIZE[i] S FST[i] S (LAB[i]=="" ? "-" : LAB[i])
                     else
-                        printf "[mounted]   %-14s %-9s %-7s %s\n", dev, SIZE[i], FST[i], MNT[i]
+                        print "mounted" S dev S SIZE[i] S FST[i] S MNT[i]
                 }
-            }'
-    } > "$tmp"
-
-    # Only the Back line present -> nothing removable to act on.
-    if [ "$(wc -l < "$tmp")" -le 1 ]; then
-        rm -f "$tmp"
-        notify "mount" "no removable filesystems found"
-        gum style --border double --padding "1" --foreground "#FFA500" \
-            "No removable devices to mount" 2>/dev/null || true
-        sleep 2
-        return 1
-    fi
-
-    pick=$(tv --source-command "cat $tmp" --input-header "Mount / Unmount (removable)" --no-sort --no-preview)
-    rc=$?
-    rm -f "$tmp"
-    [ $rc -eq 0 ] || return 0
-    [ -n "$pick" ] || return 0
-    plain=$(printf '%s' "$pick" | sed -E 's/\x1b\[[0-9;]*m//g')
-    case "$plain" in *"$BACK_PLAIN"*|"← Back") return 0 ;; esac
-
-    state=$(printf '%s' "$plain" | awk '{print $1}')
-    dev=$(printf   '%s' "$plain" | awk '{print $2}')
-    case "$dev" in
-        /dev/*) : ;;
-        *) notify -u critical "mount" "could not parse device from selection"; return 1 ;;
-    esac
-
-    case "$state" in
-        "[unmounted]")
-            local out mp label
-            if out=$(udisksctl mount -b "$dev" 2>&1); then
-                notify "mount" "${out:-mounted $dev}"
-            else
-                label=$(lsblk -rno LABEL "$dev" 2>/dev/null)
-                [ -n "$label" ] || label=$(basename "$dev")
-                mp="/run/media/$USER/$label"
-                if sudo -n mkdir -p "$mp" 2>/dev/null && sudo -n mount "$dev" "$mp" 2>/dev/null; then
-                    notify "mount" "mounted $dev -> $mp"
-                else
-                    notify -u critical "mount" "mount failed: $dev"
-                fi
-            fi
-            ;;
-        "[mounted]")
-            # Device-aware unmount: one device (e.g. /dev/sda1 btrfs) can carry
-            # MANY mountpoints (subvols). Unmount ALL of them, not just by-device,
-            # and stop known holders first so umount isn't EBUSY.
-            local -a targets; local t still
-            mapfile -t targets < <(findmnt -rno TARGET "$dev" 2>/dev/null)
-            [ "${#targets[@]}" -gt 0 ] || targets=("$dev")
-
-            # ollama anchors HOME/OLLAMA_MODELS/cwd at /mnt/ollama-models and
-            # pins that subvol — stop it before unmounting.
-            for t in "${targets[@]}"; do
-                if [ "$t" = "/mnt/ollama-models" ] && systemctl is-active --quiet ollama 2>/dev/null; then
-                    sudo -n systemctl stop ollama 2>/dev/null \
-                        && notify "mount" "stopped ollama (pinned /mnt/ollama-models)"
-                    break
-                fi
-            done
-
-            if [ "${#targets[@]}" -eq 1 ] && udisksctl unmount -b "$dev" >/dev/null 2>&1; then
-                notify "mount" "unmounted $dev"          # clean USB-stick path (no sudo)
-            else
-                for t in "${targets[@]}"; do
-                    sudo -n umount "$t" 2>/dev/null || true
-                done
-                still=$(findmnt -rno TARGET "$dev" 2>/dev/null | paste -sd' ')
-                if [ -z "$still" ]; then
-                    notify "mount" "unmounted $dev (${#targets[@]} mount(s))"
-                else
-                    notify -u critical "mount" "still busy: $still"
-                fi
-            fi
-            ;;
-        *)
-            notify -u critical "mount" "unknown state: $state"
-            ;;
-    esac
-    exit 0
+            }')
 }
 
-# --- top-level picker --------------------------------------------------------
+# Toggle the row's device.
+#   mount:   udisksctl first (no sudo, auto-creates /run/media/$USER/<label>;
+#            udisksd is D-Bus-activated even when the unit reads "inactive"),
+#            then `sudo -n mount` into an auto-made mountpoint.
+#   unmount: every mountpoint of the device, holders stopped first.
+mount_act() {
+    local dev=${L_ID[$ll_cur]} state=${L_STATE[$ll_cur]}
+    case "$state" in
+    unmounted)
+        local out mp label
+        live_say "Mounting $dev …"
+        if out=$(udisksctl mount -b "$dev" 2>&1); then
+            L_MSG=${out:-mounted $dev}
+        else
+            label=$(lsblk -rno LABEL "$dev" 2>/dev/null)
+            [ -n "$label" ] || label=$(basename "$dev")
+            mp="/run/media/$USER/$label"
+            if sudo -n mkdir -p "$mp" 2>/dev/null && sudo -n mount "$dev" "$mp" 2>/dev/null; then
+                L_MSG="mounted $dev -> $mp"
+            else
+                L_MSG="mount failed: $dev"
+            fi
+        fi
+        ;;
+    mounted)
+        # One device (e.g. a btrfs /dev/sda1) can carry MANY mountpoints
+        # (subvols). Unmount ALL of them, not just by-device, and stop known
+        # holders first so umount isn't EBUSY.
+        local -a targets
+        local t still note=''
+        live_say "Unmounting $dev …"
+        mapfile -t targets < <(findmnt -rno TARGET "$dev" 2>/dev/null)
+        [ "${#targets[@]}" -gt 0 ] || targets=("$dev")
+
+        # ollama anchors HOME/OLLAMA_MODELS/cwd at /mnt/ollama-models and
+        # pins that subvol — stop it before unmounting.
+        for t in "${targets[@]}"; do
+            if [ "$t" = "/mnt/ollama-models" ] && systemctl is-active --quiet ollama 2>/dev/null; then
+                sudo -n systemctl stop ollama 2>/dev/null && note=' (stopped ollama)'
+                break
+            fi
+        done
+
+        if [ "${#targets[@]}" -eq 1 ] && udisksctl unmount -b "$dev" >/dev/null 2>&1; then
+            L_MSG="unmounted $dev$note"
+        else
+            for t in "${targets[@]}"; do
+                sudo -n umount "$t" 2>/dev/null || true
+            done
+            still=$(findmnt -rno TARGET "$dev" 2>/dev/null | paste -sd' ')
+            if [ -z "$still" ]; then
+                L_MSG="unmounted $dev (${#targets[@]} mount(s))$note"
+            else
+                L_MSG="still busy: $still"
+            fi
+        fi
+        ;;
+    esac
+}
+
+run_mount() {
+    live_list $'\xf3\xb0\x8b\x8a  Mount' "#FFA500" mount_build mount_act \
+        "j/k move   enter mount / unmount   q back" '' \
+        "no removable devices — plug one in"
+}
+
+# --- Functions screen ------------------------------------------------------------
+
+# open_lister <name> — run one lister. The tv pickers get the cursor back for
+# their own prompt; every lister returns here on Back / Esc / q.
+open_lister() {
+    case "$1" in
+    run | killer | pass)
+        printf '\e[?25h'
+        case "$1" in
+        run) run_dmenu ;;
+        killer) run_killer ;;
+        pass) run_pass ;;
+        esac
+        ;;
+    wifi) run_wifi ;;
+    blue) run_blue ;;
+    mount) run_mount ;;
+    *) return 1 ;;
+    esac
+    printf '\e[?25l\e[2J'
+}
+
+top_build() {
+    live_add run '' 0 "r   run      launch a program" '' "#00FF00"
+    live_add killer '' 0 "x   killer   kill a process" '' "#FF3030"
+    live_add pass '' 0 "p   pass     copy a password" '' "#FF00FF"
+    live_add wifi '' 0 "w   wifi     join a network" '' "#FFD700"
+    live_add blue '' 0 "b   blue     bluetooth devices" '' "#00FFFF"
+    live_add mount '' 0 "m   mount    removable drives" '' "#FFA500"
+}
+
+top_act() {
+    open_lister "${L_ID[$ll_cur]}" || true
+    L_MSG=''
+}
+
+# A letter opens its lister without moving to it first.
+top_key() {
+    case "$1" in
+    r) ll_cur=0 ;;
+    x) ll_cur=1 ;;
+    p) ll_cur=2 ;;
+    w) ll_cur=3 ;;
+    b) ll_cur=4 ;;
+    m) ll_cur=5 ;;
+    *) return 1 ;;
+    esac
+    ll_id=${L_ID[$ll_cur]}
+    top_act
+    return 0
+}
 
 # Direct mode: `lister.sh <function>` jumps straight to a single lister and
-# exits, bypassing the Functions menu. Used by dedicated dwm keybinds (e.g.
-# MODKEY|Shift+m -> mount). With no arg we fall through to the interactive
-# Functions loop below.
+# exits when it is left, bypassing the Functions screen. Used by dedicated
+# keybinds (e.g. $mod Shift+m -> mount) and by audio-menu (`lister.sh blue`).
 if [ "${1:-}" != "" ]; then
     unset_gum
-    case "$1" in
-        run)    run_dmenu ;;
-        killer) run_killer ;;
-        pass)   run_pass ;;
-        wifi)   run_wifi ;;
-        blue)   run_blue ;;
-        mount)  run_mount ;;
-        *)      notify -u critical "lister" "unknown function: $1" ;;
-    esac
-    # Functions exit 0 on action; a Back/Esc/no-op returns here -> close.
+    open_lister "$1" || notify -u critical "lister" "unknown function: $1"
     exit 0
 fi
 
-# Main loop: after any lister returns (selection made, back picked, or Esc
-# cancelled), come back to the Functions picker. Exit only when the user
-# cancels the top-level tv picker itself.
-while :; do
-    unset_gum
-
-    # tv (television) — fuzzy-find over the list of listers. Ad-hoc channel
-    # sourced from a printf of the lister names. Icons are prefixed for
-    # visual parity with the inner pickers.
-    choice=$(tv \
-        --source-command "printf '%s\n'   run   killer   pass 󰖩  wifi   blue 󰋊  mount" \
-        --input-header "Functions" \
-        --no-sort) || exit 0
-    [ -n "$choice" ] || exit 0
-    # Strip icon prefix; keep the last whitespace-separated token.
-    choice=${choice##* }
-
-    unset_gum
-    case "$choice" in
-        run)    run_dmenu ;;
-        killer) run_killer ;;
-        pass)   run_pass ;;
-        wifi)   run_wifi ;;
-        blue)   run_blue ;;
-        mount)  run_mount ;;
-        *)      exit 0 ;;
-    esac
-    clear
-done
+unset_gum
+live_list "Functions" "#0088AA" top_build top_act \
+    "j/k move   enter open   r x p w b m jump   q quit" top_key
+exit 0
